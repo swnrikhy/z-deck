@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -24,6 +25,8 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.app.Notification
 import android.view.Gravity
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.View
 import android.view.ViewGroup
 import android.util.Base64
@@ -154,6 +157,10 @@ class MainActivity : Activity() {
     private lateinit var sidebarPanel: LinearLayout
     private lateinit var sidebarList: LinearLayout
     private lateinit var engineContainer: FrameLayout
+    private lateinit var rootView: FrameLayout
+    private lateinit var columnView: LinearLayout
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var overlay: LinearLayout
     private lateinit var overlayText: TextView
     private lateinit var overlayBtn: Button
@@ -494,6 +501,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (fullscreenView != null) {
+            exitFullscreen()
+            return
+        }
         if (::sidebarScrim.isInitialized && sidebarScrim.visibility == View.VISIBLE) {
             closeSidebar()
             return
@@ -665,12 +676,98 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Tombol layar penuh: video hasil generate jadi fullscreen. */
+    private fun requestVideoFullscreen() {
+        val wv = engine
+        if (wv == null) {
+            toast(t("Belum ada halaman/video yang dibuka.", "No page/video open yet."))
+            return
+        }
+        val js = """
+            (function () {
+              var vids = Array.prototype.slice.call(
+                document.querySelectorAll('video'));
+              vids.sort(function (a, b) {
+                var ra = a.getBoundingClientRect();
+                var rb = b.getBoundingClientRect();
+                return (rb.width * rb.height) - (ra.width * ra.height);
+              });
+              var v = vids[0];
+              if (!v) return 'none';
+              try { v.play(); } catch (e) {}
+              var req = v.requestFullscreen || v.webkitRequestFullscreen ||
+                v.webkitEnterFullscreen;
+              if (req) { req.call(v); return 'ok'; }
+              return 'unsupported';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(js) { raw ->
+            if (raw != null && raw.contains("none")) {
+                toast(t(
+                    "Tidak ada video di halaman ini. Buka video hasil generate dulu, lalu ketuk layar penuh.",
+                    "No video on this page. Open a generated video first, then tap fullscreen.",
+                ))
+            }
+        }
+    }
+
+    private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback?) {
+        if (fullscreenView != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        fullscreenView = view
+        fullscreenCallback = callback
+        view.setBackgroundColor(Color.BLACK)
+        rootView.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        columnView.visibility = View.GONE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+    }
+
+    private fun exitFullscreen() {
+        val view = fullscreenView ?: return
+        fullscreenView = null
+        (view.parent as? ViewGroup)?.removeView(view)
+        columnView.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.show(WindowInsets.Type.systemBars())
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
+        val cb = fullscreenCallback
+        fullscreenCallback = null
+        cb?.onCustomViewHidden()
+    }
+
     private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(bg) }
+        rootView = root
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
         }
+        columnView = column
         root.addView(
             column,
             FrameLayout.LayoutParams(
@@ -716,6 +813,17 @@ class MainActivity : Activity() {
                         activeId?.let { openAccount(it) }
                     }
                 }
+            },
+        )
+        topBar.addView(
+            TextView(this).apply {
+                text = "\u26F6"
+                textSize = 19f
+                setTextColor(textMain)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(2), dp(10), dp(2))
+                contentDescription = t("Layar penuh", "Fullscreen")
+                setOnClickListener { requestVideoFullscreen() }
             },
         )
         vpnView = label("", 13f, textDim, true)
@@ -1530,6 +1638,17 @@ class MainActivity : Activity() {
     }
 
     private inner class EngineChrome(private val account: Account) : WebChromeClient() {
+        override fun onShowCustomView(
+            view: View,
+            callback: CustomViewCallback?,
+        ) {
+            enterFullscreen(view, callback)
+        }
+
+        override fun onHideCustomView() {
+            exitFullscreen()
+        }
+
         override fun onCreateWindow(
             view: WebView,
             isDialog: Boolean,

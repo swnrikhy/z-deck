@@ -156,6 +156,8 @@ claim a DMG exists before the CI artifact does.
   check on launch (silent unless a newer android-build exists),
   remember last opened account, reload button in the top bar,
   dark/light follows the phone (palette + WebView force-dark),
+  fullscreen button in the top bar for generated videos (HTML5
+  custom-view fullscreen, landscape + immersive, Back exits),
   downloads land in the phone's normal Downloads folder (public
   DIRECTORY_DOWNLOADS / MediaStore Downloads for blob/data, never
   a custom app folder).
