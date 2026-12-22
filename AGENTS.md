@@ -103,8 +103,8 @@ claim a DMG exists before the CI artifact does.
   muse.ai page fills the app. Layout per owner screenshot
   2026-12-22: dark top bar (hamburger, active account name, VPN
   status green at right), hamburger opens a sidebar account list
-  for switching, bottom navigation bar (<, >, Muat ulang,
-  Beranda). No recreated chat, no group chat, no group-chat
+  for switching. No bottom navigation bar (owner correction
+  2026-12-22). No recreated chat, no group chat, no group-chat
   button.
 - **Isolation:** AndroidX WebView `MULTI_PROFILE`, one profile per
   account, set before any load. Unsupported WebView = refuse to

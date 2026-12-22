@@ -46,9 +46,10 @@ import java.util.concurrent.Executors
  * page of the open account is shown inside the app (owner decision
  * 2026-12-22: native page in-app, NOT a recreated custom chat).
  * Top bar (hamburger, active account name, VPN status) + sidebar
- * account list switch accounts without re-login; bottom navigation
- * bar; one central settings panel; no group chat, no group-chat
- * button. (Layout per owner screenshot, 2026-12-22.)
+ * account list switch accounts without re-login; no bottom
+ * navigation bar (owner correction 2026-12-22); one central
+ * settings panel; no group chat, no group-chat button. (Layout
+ * per owner screenshot, 2026-12-22.)
  *
  * Isolation: each account owns an AndroidX WebView profile
  * (MULTI_PROFILE) — cookies/storage/cache fully separate. If the
@@ -321,25 +322,6 @@ class MainActivity : Activity() {
             ),
         )
         column.addView(stage)
-
-        // Bottom navigation: back, forward, reload, home.
-        val bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(surface)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-        }
-        fun navButton(text: String, action: () -> Unit): Button =
-            smallButton(text).apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { leftMargin = dp(4); rightMargin = dp(4) }
-                setOnClickListener { action() }
-            }
-        bottomBar.addView(navButton("<") { if (engine?.canGoBack() == true) engine?.goBack() })
-        bottomBar.addView(navButton(">") { if (engine?.canGoForward() == true) engine?.goForward() })
-        bottomBar.addView(navButton("Muat ulang") { engine?.reload() })
-        bottomBar.addView(navButton("Beranda") { engine?.loadUrl("https://muse.ai/") })
-        column.addView(bottomBar)
 
         // Sidebar drawer: scrim + account list panel.
         sidebarScrim = View(this).apply {
