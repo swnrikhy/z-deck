@@ -649,7 +649,8 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
         .ok_or_else(|| "Jendela utama belum siap.".to_string())?;
     let bounds = {
         let state = app.state::<AppState>();
-        *state.bounds.lock().unwrap()
+        let bounds = *state.bounds.lock().unwrap();
+        bounds
     };
 
     let popup_account = account.clone();
