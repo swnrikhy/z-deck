@@ -161,6 +161,10 @@ class MainActivity : Activity() {
     private lateinit var columnView: LinearLayout
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    // Orientation matching the video's own shape, captured before
+    // fullscreen starts: vertical Shorts stay portrait, wide
+    // videos rotate to landscape (owner correction 2026-12-23).
+    private var pendingFullscreenOrientation: Int? = null
     private lateinit var overlay: LinearLayout
     private lateinit var overlayText: TextView
     private lateinit var overlayBtn: Button
@@ -676,7 +680,11 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Tombol layar penuh: video hasil generate jadi fullscreen. */
+    /**
+     * Tombol layar penuh: video hasil generate jadi fullscreen.
+     * Orientation follows the video's own shape — vertical
+     * (Shorts) stays portrait, wide rotates to landscape.
+     */
     private fun requestVideoFullscreen() {
         val wv = engine
         if (wv == null) {
@@ -694,10 +702,19 @@ class MainActivity : Activity() {
               });
               var v = vids[0];
               if (!v) return 'none';
+              var w = v.videoWidth || 0;
+              var h = v.videoHeight || 0;
+              if (!w || !h) {
+                var r = v.getBoundingClientRect();
+                w = r.width; h = r.height;
+              }
+              var shape = 'square';
+              if (h > w) shape = 'portrait';
+              else if (w > h) shape = 'landscape';
               try { v.play(); } catch (e) {}
               var req = v.requestFullscreen || v.webkitRequestFullscreen ||
                 v.webkitEnterFullscreen;
-              if (req) { req.call(v); return 'ok'; }
+              if (req) { req.call(v); return 'ok:' + shape; }
               return 'unsupported';
             })()
         """.trimIndent()
@@ -707,7 +724,70 @@ class MainActivity : Activity() {
                     "Tidak ada video di halaman ini. Buka video hasil generate dulu, lalu ketuk layar penuh.",
                     "No video on this page. Open a generated video first, then tap fullscreen.",
                 ))
+                return@evaluateJavascript
             }
+            val orientation = orientationForShape(raw) ?: return@evaluateJavascript
+            // onShowCustomView may not have fired yet; stash it for
+            // enterFullscreen, or apply now if already fullscreen.
+            pendingFullscreenOrientation = orientation
+            if (fullscreenView != null) {
+                requestedOrientation = orientation
+                pendingFullscreenOrientation = null
+            }
+        }
+    }
+
+    private fun orientationForShape(raw: String?): Int? {
+        if (raw == null) return null
+        return when {
+            raw.contains("portrait") ->
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            raw.contains("landscape") ->
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            raw.contains("square") ->
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            else -> null
+        }
+    }
+
+    /**
+     * For fullscreen started from the page's own video controls
+     * (no top-bar tap, so no pending orientation): read the
+     * fullscreen video's intrinsic size and match it. Unknown
+     * keeps whatever orientation is already set.
+     */
+    private fun applyFullscreenOrientation(view: View) {
+        val wv = engine ?: return
+        val js = """
+            (function () {
+              var el = document.fullscreenElement ||
+                document.webkitFullscreenElement;
+              var v = null;
+              if (el && el.tagName === 'VIDEO') v = el;
+              if (!v && el) v = el.querySelector('video');
+              if (!v) {
+                var vids = Array.prototype.slice.call(
+                  document.querySelectorAll('video'));
+                vids.sort(function (a, b) {
+                  var ra = a.getBoundingClientRect();
+                  var rb = b.getBoundingClientRect();
+                  return (rb.width * rb.height) - (ra.width * ra.height);
+                });
+                v = vids[0];
+              }
+              if (!v) return 'unknown';
+              var w = v.videoWidth || 0;
+              var h = v.videoHeight || 0;
+              if (!w || !h) return 'unknown';
+              if (h > w) return 'portrait';
+              if (w > h) return 'landscape';
+              return 'square';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(js) { raw ->
+            if (fullscreenView !== view) return@evaluateJavascript
+            val orientation = orientationForShape(raw) ?: return@evaluateJavascript
+            requestedOrientation = orientation
         }
     }
 
@@ -727,7 +807,14 @@ class MainActivity : Activity() {
             ),
         )
         columnView.visibility = View.GONE
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // Follow the video's shape, never force landscape:
+        // vertical Shorts stay portrait. The pending value comes
+        // from the top-bar button; page-started fullscreen is
+        // corrected by applyFullscreenOrientation below.
+        requestedOrientation = pendingFullscreenOrientation
+            ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        pendingFullscreenOrientation = null
+        applyFullscreenOrientation(view)
         if (Build.VERSION.SDK_INT >= 30) {
             window.insetsController?.let {
                 it.hide(WindowInsets.Type.systemBars())
@@ -746,6 +833,7 @@ class MainActivity : Activity() {
     private fun exitFullscreen() {
         val view = fullscreenView ?: return
         fullscreenView = null
+        pendingFullscreenOrientation = null
         (view.parent as? ViewGroup)?.removeView(view)
         columnView.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED

@@ -157,7 +157,9 @@ claim a DMG exists before the CI artifact does.
   remember last opened account, reload button in the top bar,
   dark/light follows the phone (palette + WebView force-dark),
   fullscreen button in the top bar for generated videos (HTML5
-  custom-view fullscreen, landscape + immersive, Back exits),
+  custom-view fullscreen + immersive, Back exits; orientation
+  follows the video's own shape — vertical Shorts stay portrait,
+  wide videos rotate to landscape, owner correction 2026-12-23),
   downloads land in the phone's normal Downloads folder (public
   DIRECTORY_DOWNLOADS / MediaStore Downloads for blob/data, never
   a custom app folder).
