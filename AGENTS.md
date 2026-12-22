@@ -100,8 +100,12 @@ claim a DMG exists before the CI artifact does.
 - **Native muse.ai page in-app** (owner decision 2026-12-22,
   supersedes the Android custom-chat preview; the macOS custom
   chat decision above is unchanged): the open account's real
-  muse.ai page fills the app under the account cards. No recreated
-  chat, no group chat, no group-chat button.
+  muse.ai page fills the app. Layout per owner screenshot
+  2026-12-22: dark top bar (hamburger, active account name, VPN
+  status green at right), hamburger opens a sidebar account list
+  for switching, bottom navigation bar (<, >, Muat ulang,
+  Beranda). No recreated chat, no group chat, no group-chat
+  button.
 - **Isolation:** AndroidX WebView `MULTI_PROFILE`, one profile per
   account, set before any load. Unsupported WebView = refuse to
   open accounts (fail-closed), never mix sessions.

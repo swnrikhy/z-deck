@@ -25,7 +25,6 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -46,8 +45,10 @@ import java.util.concurrent.Executors
  * Z Deck Android: many Muse accounts in one app. The real muse.ai
  * page of the open account is shown inside the app (owner decision
  * 2026-12-22: native page in-app, NOT a recreated custom chat).
- * Account cards switch accounts without re-login; one central
- * settings panel; no group chat, no group-chat button.
+ * Top bar (hamburger, active account name, VPN status) + sidebar
+ * account list switch accounts without re-login; bottom navigation
+ * bar; one central settings panel; no group chat, no group-chat
+ * button. (Layout per owner screenshot, 2026-12-22.)
  *
  * Isolation: each account owns an AndroidX WebView profile
  * (MULTI_PROFILE) — cookies/storage/cache fully separate. If the
@@ -80,6 +81,7 @@ class MainActivity : Activity() {
     private val accent = Color.parseColor("#2563EB")
     private val warn = Color.parseColor("#FCD34D")
     private val danger = Color.parseColor("#FB7185")
+    private val green = Color.parseColor("#4ADE80")
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -93,8 +95,11 @@ class MainActivity : Activity() {
     private var exitIp: String? = null
     private var generation = 0
 
-    private lateinit var chipsRow: LinearLayout
-    private lateinit var statusView: TextView
+    private lateinit var nameView: TextView
+    private lateinit var vpnView: TextView
+    private lateinit var sidebarScrim: View
+    private lateinit var sidebarPanel: LinearLayout
+    private lateinit var sidebarList: LinearLayout
     private lateinit var engineContainer: FrameLayout
     private lateinit var overlay: LinearLayout
     private lateinit var overlayText: TextView
@@ -222,6 +227,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (::sidebarScrim.isInitialized && sidebarScrim.visibility == View.VISIBLE) {
+            closeSidebar()
+            return
+        }
         // Close a popup overlay first, then page history.
         if (engineContainer.childCount > 1) {
             val top = engineContainer.getChildAt(engineContainer.childCount - 1)
@@ -238,45 +247,42 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
+        val root = FrameLayout(this).apply { setBackgroundColor(bg) }
+        val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
         }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(6))
-        }
-        header.addView(label("Z Deck", 20f, textMain, true))
-        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        header.addView(smallButton("Muat ulang").apply {
-            setOnClickListener { engine?.reload() }
-        })
-        header.addView(smallButton("Pengaturan").apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(8) }
-            setOnClickListener { showSettings() }
-        })
-        root.addView(header)
-
-        chipsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-        }
         root.addView(
-            HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(chipsRow)
-            },
+            column,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
         )
 
-        statusView = label("", 12.5f, textDim).apply {
-            setPadding(dp(16), dp(2), dp(16), dp(8))
+        // Top bar: hamburger | active account name | VPN status.
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(8), dp(10), dp(16), dp(10))
         }
-        root.addView(statusView)
+        topBar.addView(
+            TextView(this).apply {
+                text = "\u2630"
+                textSize = 22f
+                setTextColor(textMain)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(2), dp(12), dp(2))
+                setOnClickListener { openSidebar() }
+            },
+        )
+        nameView = label("Z Deck", 18f, textMain, true)
+        topBar.addView(nameView)
+        topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        vpnView = label("", 13f, textDim, true)
+        topBar.addView(vpnView)
+        column.addView(topBar)
 
         val stage = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -314,9 +320,91 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        root.addView(stage)
+        column.addView(stage)
+
+        // Bottom navigation: back, forward, reload, home.
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        fun navButton(text: String, action: () -> Unit): Button =
+            smallButton(text).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(4); rightMargin = dp(4) }
+                setOnClickListener { action() }
+            }
+        bottomBar.addView(navButton("<") { if (engine?.canGoBack() == true) engine?.goBack() })
+        bottomBar.addView(navButton(">") { if (engine?.canGoForward() == true) engine?.goForward() })
+        bottomBar.addView(navButton("Muat ulang") { engine?.reload() })
+        bottomBar.addView(navButton("Beranda") { engine?.loadUrl("https://muse.ai/") })
+        column.addView(bottomBar)
+
+        // Sidebar drawer: scrim + account list panel.
+        sidebarScrim = View(this).apply {
+            setBackgroundColor(Color.parseColor("#99000000"))
+            visibility = View.GONE
+            setOnClickListener { closeSidebar() }
+        }
+        root.addView(
+            sidebarScrim,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        sidebarPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(16), dp(20), dp(16), dp(16))
+            visibility = View.GONE
+        }
+        sidebarPanel.addView(label("Akun", 18f, textMain, true).apply {
+            setPadding(0, 0, 0, dp(12))
+        })
+        sidebarList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sidebarPanel.addView(
+            ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+                )
+                addView(sidebarList)
+            },
+        )
+        sidebarPanel.addView(smallButton("+ Tambah akun").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { closeSidebar(); promptAddAccount() }
+        })
+        sidebarPanel.addView(smallButton("Pengaturan").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { closeSidebar(); showSettings() }
+        })
+        root.addView(
+            sidebarPanel,
+            FrameLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT),
+        )
 
         setContentView(root)
+        renderAccounts()
+    }
+
+    private fun openSidebar() {
+        renderAccounts()
+        sidebarScrim.visibility = View.VISIBLE
+        sidebarPanel.visibility = View.VISIBLE
+        sidebarPanel.bringToFront()
+    }
+
+    private fun closeSidebar() {
+        sidebarScrim.visibility = View.GONE
+        sidebarPanel.visibility = View.GONE
     }
 
     private fun showOverlay(text: String, buttonText: String?, action: (() -> Unit)?) {
@@ -342,35 +430,57 @@ class MainActivity : Activity() {
         else -> "Langsung"
     }
 
-    private fun renderChips() {
-        chipsRow.removeAllViews()
+    private fun renderAccounts() {
+        nameView.text = active()?.name ?: "Z Deck"
+        if (!::sidebarList.isInitialized) return
+        sidebarList.removeAllViews()
         for (a in accounts) {
             val selected = a.id == activeId
-            val chip = LinearLayout(this).apply {
+            val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = rounded(
-                    if (selected) Color.parseColor("#16233A") else surface,
-                    if (selected) accent else border, 14,
+                    if (selected) Color.parseColor("#16233A") else surface2,
+                    if (selected) accent else border, 12,
                 )
-                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setPadding(dp(14), dp(10), dp(14), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { rightMargin = dp(8) }
-                setOnClickListener { if (a.id != activeId) openAccount(a.id) }
+                ).apply { bottomMargin = dp(8) }
+                setOnClickListener {
+                    closeSidebar()
+                    if (a.id != activeId) openAccount(a.id)
+                }
             }
-            chip.addView(label(a.name, 15f, textMain, true))
-            chip.addView(label(routeBadge(a), 11.5f, if (a.route == "wireguard" && !a.sleeping) warn else textDim))
-            chipsRow.addView(chip)
+            row.addView(label(a.name, 16f, textMain, true))
+            row.addView(
+                label(
+                    routeBadge(a), 12f,
+                    if (a.route == "wireguard" && !a.sleeping) warn else textDim,
+                ),
+            )
+            sidebarList.addView(row)
         }
-        chipsRow.addView(smallButton("+ Akun").apply {
-            setOnClickListener { promptAddAccount() }
-        })
     }
 
+    /** Short VPN status at the right of the top bar. */
     private fun setStatus(text: String, color: Int = textDim) {
-        statusView.text = text
-        statusView.setTextColor(color)
+        val a = active()
+        nameView.text = a?.name ?: "Z Deck"
+        val lower = text.lowercase()
+        val (short, shortColor) = when {
+            "tidur" in lower -> "\u25CF Tidur" to warn
+            "menyambungkan" in lower -> "\u25CF VPN menyambung\u2026" to warn
+            color == danger || "gagal" in lower || "ditahan" in lower ||
+                "dihentikan" in lower || "belum diimpor" in lower ->
+                "\u25CF Terblokir" to danger
+            a?.route == "wireguard" && routeProven ->
+                "\u25CF VPN terhubung" to green
+            a?.route == "wireguard" -> "\u25CF VPN" to warn
+            else -> "\u25CF Langsung" to green
+        }
+        vpnView.text = short
+        vpnView.setTextColor(shortColor)
     }
 
     private fun statusForActive(): String {
@@ -394,7 +504,7 @@ class MainActivity : Activity() {
         routeProven = false
         exitIp = null
         teardownEngine()
-        renderChips()
+        renderAccounts()
 
         if (account.sleeping) {
             setStatus("${account.name} lagi tidur.", warn)
@@ -945,7 +1055,7 @@ class MainActivity : Activity() {
                     real.sleeping = draft.sleeping
                 }
                 saveAccounts()
-                renderChips()
+                renderAccounts()
                 if (activeChanged) activeId?.let { openAccount(it) }
                 toast("Pengaturan tersimpan.")
             }
@@ -1007,11 +1117,11 @@ class MainActivity : Activity() {
             }
         }
         saveAccounts()
-        renderChips()
+        renderAccounts()
         if (wasActive) {
             val next = accounts.firstOrNull()
             if (next != null) openAccount(next.id)
-            else showOverlay("Belum ada akun. Tambah akun lewat tombol + Akun.", null, null)
+            else showOverlay("Belum ada akun. Tambah akun lewat sidebar (ikon hamburger).", null, null)
         }
     }
 }

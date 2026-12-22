@@ -2,7 +2,10 @@
 
 Banyak akun Muse dalam satu aplikasi HP. Halaman muse.ai asli
 tiap akun tampil di dalam aplikasi (bukan chat buatan sendiri),
-kartu akun buat gonta-ganti tanpa login ulang, sesi tiap akun
+bar atas gelap berisi ikon hamburger, nama akun aktif, dan status
+VPN terhubung hijau di kanan; hamburger membuka sidebar daftar
+akun buat gonta-ganti tanpa login ulang; di bawah ada tombol
+navigasi <, >, Muat ulang, Beranda. Sesi tiap akun
 kepisah total lewat profil WebView AndroidX, pengaturan satu panel
 terpusat, tanpa grup chat.
 
