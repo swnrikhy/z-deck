@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Shell webview only. Account webviews get no Tauri IPC access at all; custom commands additionally reject any caller whose webview label is not \"shell\" (see ensure_shell in lib.rs).","identifier":"default","permissions":["core:default"],"webviews":["shell"]}

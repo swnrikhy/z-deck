@@ -1,0 +1,73 @@
+# AGENTS.md — Z Deck
+
+Desktop app (Tauri 2, macOS DMG via GitHub Actions) holding many
+Muse accounts in one window. UI is Indonesian; code/comments/docs
+(except README) are English. There is deliberately **no group-chat
+feature** — do not add one.
+
+## Locked decisions
+
+- **VPN is per account** (owner decision, supersedes the old app's
+  global route): each account owns a SOCKS5 forwarder
+  (`src-tauri/src/forwarder.rs`) and, in WireGuard mode, its own
+  wireproxy tunnel. One account's route change/failure must never
+  disturb another account.
+- **Fail-closed, per account:** while an account's WireGuard tunnel
+  is connecting or unproven, its forwarder stays `Blocked` and its
+  page stays hidden. "Connected" only after tunnel pong + exit-IP
+  proof (exit IP readable through the tunnel and different from the
+  direct IP; direct-probe failure + tunnel-probe success is accepted
+  proof — see `connect_blocking`). Never fall back to the real IP.
+- **Never recreate account webviews to change route.** A webview's
+  `proxy_url` (its account forwarder) is fixed for its life; route
+  changes flip the forwarder upstream and abort live connections.
+  Sleep closes the webview, wake recreates it from the same profile.
+- **Isolation:** `profile_identifier(uuid bytes)` on macOS/Windows,
+  `data_directory` on Linux. Shell webview is proxy-free on
+  macOS/Linux. Windows is not a target yet (per-account proxies vs
+  WebView2 shared-environment rules are unresolved there).
+- **Navigation:** in-app hosts are muse.ai + Google/Facebook/
+  Apple/Microsoft/Meta sign-in and asset hosts (`nav.rs`) — never
+  sacrifice a login domain. Pixel hosts (`fbthirdpartypixel.com`,
+  `connect.facebook.net`) are denied silently and must never open
+  the system browser. Other http/https opens the system browser;
+  other schemes are refused. Auth popups reuse the account's profile
+  + forwarder.
+- **Secrets:** sanitized `.conf` only in `app_data_dir/vault/<id>.conf`
+  (0600 unix), runtime wireproxy configs 0600 and deleted on stop.
+  Private keys / `.conf` contents never reach the frontend, logs, or
+  git. `wg.rs` whitelist is the only config entry point; do not
+  loosen it. Engine stderr is never surfaced (it can echo config).
+- **IPC:** capabilities are shell-only and every command rejects
+  non-shell callers (`ensure_shell`). Account pages get zero Tauri
+  access.
+- **wireproxy** binary never enters git; version + SHA-256 pinned in
+  `scripts/fetch-wireproxy.mjs` (v1.1.3). Bumping means updating
+  checksums from the official release.
+- **Bounds:** account-view rect is clamped in Rust (`clamp_bounds`)
+  clear of sidebar (240px) / topbar (52px); frontend reports 0x0
+  while settings covers the content area. Keep CSS and Rust
+  constants in sync.
+- **Tunnel death:** wireproxy process exit blocks that account
+  immediately (monitor loop). `/readyz` pong staleness is not a
+  death signal after connect (ICMP rate-limiting false alarms);
+  manual Tes IP re-proves and blocks on failure.
+- Dependency features are load-bearing: tauri `unstable` (child
+  webviews), tauri `macos-proxy` on macOS (else `proxy_url` is
+  silently ignored), ureq `socks-proxy` + `tls`.
+
+## Verify before calling anything done
+
+```bash
+node --check src/main.js
+node --check scripts/fetch-wireproxy.mjs
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Builds happen in GitHub Actions (`.github/workflows/build-macos.yml`,
+arm64 + x64 DMG, no secrets); the owner does not run npm locally.
+Real Gmail sign-in and a real provider tunnel can only be proven by
+the owner on their Mac. Report exactly what is proven vs not; never
+claim a DMG exists before the CI artifact does.

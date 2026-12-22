@@ -1,0 +1,288 @@
+//! Navigation policy for account webviews.
+//!
+//! Three buckets, decided in Rust for every navigation and new-window
+//! request (the init script below is only a convenience so external
+//! link clicks are not swallowed by the page — Rust re-validates
+//! everything it signals):
+//!
+//! 1. **In-app hosts** — Muse itself plus the sign-in providers and
+//!    their asset hosts. These navigate inside the account webview /
+//!    auth popup. No login domain is ever sacrificed: Gmail, Facebook,
+//!    Apple, and Microsoft sign-in all stay in-app, in the account's
+//!    own profile and through the account's own route.
+//! 2. **Tracking/pixel hosts** (`fbthirdpartypixel.com`,
+//!    `connect.facebook.net`) — denied silently. They must never
+//!    become a system-browser tab; that was the "tab pixel kebuka
+//!    sendiri" bug class.
+//! 3. **Everything else** — plain http/https links open in the system
+//!    browser and the account page stays where it is. Non-http(s)
+//!    schemes (`file:`, `javascript:`, custom protocol handlers) are
+//!    refused outright so a hostile page cannot launch arbitrary apps.
+
+use tauri::Url;
+
+/// Path prefix the init script navigates to; intercepted in
+/// `on_navigation` and never actually loaded.
+pub const SIGNAL_PREFIX: &str = "/__z-deck-external/";
+
+/// Hosts allowed inside an account webview (plus their subdomains):
+/// Muse, Google sign-in + assets, Facebook, Apple, Microsoft, Meta.
+const IN_APP_HOSTS: &[&str] = &[
+    "muse.ai",
+    "accounts.google.com",
+    "google.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "facebook.com",
+    "appleid.apple.com",
+    "login.microsoftonline.com",
+    "meta.com",
+];
+
+/// Tracking/pixel hosts denied silently, never opened externally.
+const TRACKING_HOSTS: &[&str] = &["fbthirdpartypixel.com", "connect.facebook.net"];
+
+fn host_matches(host: &str, domains: &[&str]) -> bool {
+    let host = host.to_ascii_lowercase();
+    domains
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+pub fn is_in_app_host(host: &str) -> bool {
+    host_matches(host, IN_APP_HOSTS)
+}
+
+pub fn is_tracking_url(url: &Url) -> bool {
+    match url.host_str() {
+        Some(host) => host_matches(host, TRACKING_HOSTS),
+        None => false,
+    }
+}
+
+/// May this URL load inside the account webview?
+pub fn navigation_allowed(url: &Url) -> bool {
+    match url.scheme() {
+        // In-page constructs the app itself relies on.
+        "about" | "data" | "blob" => return true,
+        "https" => {}
+        _ => return false,
+    }
+    match url.host_str() {
+        Some(host) => is_in_app_host(host),
+        None => false,
+    }
+}
+
+/// A URL may be handed to the system browser only when it is plain
+/// http/https to a host outside the in-app and tracking sets.
+pub fn external_target(url: &Url) -> Option<String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    if is_tracking_url(url) {
+        return None;
+    }
+    let host = url.host_str()?;
+    if is_in_app_host(host) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+pub fn is_signal(url: &Url) -> bool {
+    url.path().starts_with(SIGNAL_PREFIX)
+}
+
+/// Parse the signal navigation back into the external URL to open.
+/// Returns None for non-signal URLs and for targets that fail
+/// validation (the navigation is still denied by the caller).
+pub fn parse_signal(url: &Url) -> Option<String> {
+    let encoded = url.path().strip_prefix(SIGNAL_PREFIX)?;
+    let decoded = percent_decode(encoded)?;
+    let target = Url::parse(&decoded).ok()?;
+    external_target(&target)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = input.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Init script for account (and auth popup) webviews. The native
+/// navigation/new-window callbacks alone can miss `target="_blank"`
+/// clicks and script `window.open` calls, making external links look
+/// dead. This intercepts external-link clicks in the capture phase
+/// and signals the shell through a same-origin path (the page has no
+/// IPC), which Rust validates before opening the system browser.
+/// In-app links — including every sign-in flow — keep native
+/// behaviour, and tracking hosts are left to the Rust callbacks,
+/// which deny them silently.
+pub fn init_script() -> &'static str {
+    r#"(function () {
+  if (window.__zDeckExternalLinks) return;
+  window.__zDeckExternalLinks = true;
+  var IN_APP = ['muse.ai', 'accounts.google.com', 'google.com',
+    'gstatic.com', 'googleapis.com', 'googleusercontent.com',
+    'facebook.com', 'appleid.apple.com', 'login.microsoftonline.com',
+    'meta.com'];
+  var TRACKING = ['fbthirdpartypixel.com', 'connect.facebook.net'];
+  function hostIn(host, list) {
+    for (var i = 0; i < list.length; i++) {
+      if (host === list[i] || host.endsWith('.' + list[i])) return true;
+    }
+    return false;
+  }
+  function isExternal(raw) {
+    try {
+      var u = new URL(raw, location.href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      var host = u.hostname.toLowerCase();
+      if (hostIn(host, IN_APP) || hostIn(host, TRACKING)) return null;
+      return u.href;
+    } catch (e) { return null; }
+  }
+  function signal(href) {
+    location.assign('/__z-deck-external/' + encodeURIComponent(href));
+  }
+  document.addEventListener('click', function (event) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    var node = event.target;
+    while (node && node.tagName !== 'A') node = node.parentElement;
+    if (!node || !node.href) return;
+    if (node.hasAttribute('download')) return;
+    var href = isExternal(node.href);
+    if (!href) return;
+    event.preventDefault();
+    event.stopPropagation();
+    signal(href);
+  }, true);
+  var nativeOpen = window.open;
+  window.open = function (url) {
+    if (url) {
+      var href = isExternal(String(url));
+      if (href) { signal(href); return null; }
+    }
+    return nativeOpen.apply(window, arguments);
+  };
+})();"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn muse_and_login_hosts_stay_in_app() {
+        for raw in [
+            "https://muse.ai/",
+            "https://muse.ai/chat/123",
+            "https://accounts.google.com/signin",
+            "https://www.google.com/",
+            "https://fonts.gstatic.com/s/font.woff2",
+            "https://lh3.googleusercontent.com/a/photo",
+            "https://www.facebook.com/login",
+            "https://appleid.apple.com/auth/authorize",
+            "https://login.microsoftonline.com/common/oauth2",
+            "https://www.meta.com/",
+        ] {
+            assert!(navigation_allowed(&url(raw)), "{raw}");
+            assert_eq!(external_target(&url(raw)), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn lookalike_hosts_do_not_match() {
+        for raw in [
+            "https://muse.ai.evil.com/",
+            "https://notmuse.ai/",
+            "https://google.com.evil.com/",
+        ] {
+            assert!(!navigation_allowed(&url(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn pixel_hosts_are_denied_silently() {
+        for raw in [
+            "https://fbthirdpartypixel.com/tr?id=123",
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://www.connect.facebook.net/signals",
+        ] {
+            let u = url(raw);
+            assert!(is_tracking_url(&u), "{raw}");
+            assert!(!navigation_allowed(&u), "{raw}");
+            // Crucially: never handed to the system browser.
+            assert_eq!(external_target(&u), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn external_https_link_opens_in_system_browser() {
+        assert_eq!(
+            external_target(&url("https://example.com/artikel?x=1")),
+            Some("https://example.com/artikel?x=1".to_string())
+        );
+        assert!(!navigation_allowed(&url("https://example.com/")));
+    }
+
+    #[test]
+    fn dangerous_schemes_are_refused() {
+        for raw in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "intent://scan/#Intent;scheme=zxing;end",
+        ] {
+            if let Ok(parsed) = Url::parse(raw) {
+                assert_eq!(external_target(&parsed), None, "{raw}");
+                assert!(!navigation_allowed(&parsed), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn signal_round_trips() {
+        let target = "https://example.com/artikel?a=1&b=2";
+        let encoded = target
+            .replace('%', "%25")
+            .replace(':', "%3A")
+            .replace('/', "%2F")
+            .replace('?', "%3F")
+            .replace('&', "%26")
+            .replace('=', "%3D");
+        let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{encoded}"));
+        assert!(is_signal(&signal));
+        assert_eq!(parse_signal(&signal), Some(target.to_string()));
+    }
+
+    #[test]
+    fn signal_to_internal_pixel_or_scheme_is_refused() {
+        for target in [
+            "https%3A%2F%2Fmuse.ai%2Fchat",
+            "https%3A%2F%2Ffbthirdpartypixel.com%2Ftr",
+            "file%3A%2F%2F%2Fetc%2Fpasswd",
+        ] {
+            let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{target}"));
+            assert!(is_signal(&signal));
+            assert_eq!(parse_signal(&signal), None, "{target}");
+        }
+    }
+}

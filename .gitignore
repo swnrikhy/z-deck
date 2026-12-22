@@ -1,0 +1,13 @@
+# Build output & dependencies (never commit)
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+*.dmg
+.DS_Store
+
+# wireproxy sidecar binary: pinned + SHA-256 verified at fetch time
+# (scripts/fetch-wireproxy.mjs), never committed.
+src-tauri/binaries/
+
+# WireGuard configs contain private keys. Never commit one.
+*.conf

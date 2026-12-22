@@ -1,0 +1,38 @@
+[package]
+name = "z-deck"
+version = "0.1.0"
+description = "Banyak akun Muse dalam satu jendela, VPN per akun"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "z_deck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# "unstable" is load-bearing: it enables multiple child webviews in one
+# window (shell + one native webview per account).
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+# Feature flags are load-bearing: without "socks-proxy" the IP probe
+# cannot go through the tunnel, without "tls" it cannot reach the
+# https echo services at all.
+ureq = { version = "2", features = ["socks-proxy", "tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Load-bearing on macOS: without "macos-proxy", WebviewBuilder::proxy_url
+# is silently ignored and every account would bypass its forwarder.
+tauri = { version = "2", features = ["macos-proxy"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

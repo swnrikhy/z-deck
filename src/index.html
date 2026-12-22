@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Z Deck</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Sidebar akun -->
+    <aside id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">Z</div>
+        <div>
+          <div class="brand-name">Z Deck</div>
+          <div class="brand-sub">Akun Muse</div>
+        </div>
+      </div>
+      <div id="account-list" role="listbox" aria-label="Daftar akun"></div>
+      <button id="add-account" class="add-button" type="button">+ Tambah akun</button>
+      <div class="sidebar-note">
+        Tiap akun login-nya kepisah total. VPN juga per akun — satu akun
+        bisa lewat Belanda, yang lain langsung.
+      </div>
+    </aside>
+
+    <!-- Kolom utama -->
+    <main id="main">
+      <header id="topbar">
+        <div class="topbar-title">
+          <span id="active-name">Belum ada akun</span>
+          <span id="active-badge" class="badge" hidden></span>
+          <span id="active-status" class="status-text"></span>
+        </div>
+        <div class="topbar-actions">
+          <button id="reload" type="button" title="Muat ulang halaman akun aktif">Reload</button>
+          <button id="sleep-toggle" type="button">Tidurkan</button>
+          <button id="open-settings" type="button">Pengaturan</button>
+        </div>
+      </header>
+
+      <!-- Area konten: webview akun native ditempel Rust di rect ini.
+           Placeholder di bawahnya terlihat saat tidak ada webview yang
+           ditampilkan (belum ada akun / tidur / menghubungkan / terblokir). -->
+      <section id="content">
+        <div id="placeholder"></div>
+      </section>
+    </main>
+
+    <!-- Panel pengaturan akun aktif -->
+    <section id="settings" hidden aria-label="Pengaturan akun">
+      <div class="settings-card">
+        <div class="settings-head">
+          <h2 id="settings-title">Pengaturan akun</h2>
+          <button id="close-settings" type="button">Tutup</button>
+        </div>
+
+        <label class="field">
+          <span>Nama akun</span>
+          <span class="field-row">
+            <input id="set-name" type="text" maxlength="40" placeholder="Mis. Akun utama" />
+            <button id="save-name" type="button">Simpan</button>
+          </span>
+        </label>
+
+        <fieldset class="field">
+          <legend>Rute akun ini</legend>
+          <label class="radio-row">
+            <input id="route-direct" type="radio" name="route" value="direct" />
+            <span><strong>Langsung</strong> — tanpa VPN, IP asli kamu.</span>
+          </label>
+          <label class="radio-row">
+            <input id="route-wireguard" type="radio" name="route" value="wireguard" />
+            <span><strong>WireGuard</strong> — lewat tunnel VPN khusus akun ini saja.</span>
+          </label>
+          <p id="route-hint" class="hint"></p>
+        </fieldset>
+
+        <div class="field">
+          <span>Konfigurasi WireGuard (.conf)</span>
+          <label class="field">
+            <span>Label negara/lokasi</span>
+            <input id="set-label" type="text" maxlength="40" placeholder="Mis. Belanda" />
+          </label>
+          <label class="field">
+            <span>File .conf dari provider</span>
+            <input id="set-conf-file" type="file" accept=".conf,text/plain" />
+          </label>
+          <details>
+            <summary>Atau tempel isi .conf di sini</summary>
+            <textarea id="set-conf-text" rows="6" spellcheck="false"
+              placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = ..."></textarea>
+          </details>
+          <button id="import-conf" type="button" class="primary">Impor &amp; hubungkan</button>
+          <p class="hint">
+            File .conf berisi kunci privat — perlakukan seperti password.
+            Isinya disimpan terenkripsi izin file (0600) di komputer ini saja,
+            tidak pernah ditampilkan lagi. Provider yang bisa: Proton (termasuk
+            gratis), Windscribe, Surfshark, NordVPN, Mullvad. ExpressVPN dan PIA
+            tidak menyediakan .conf WireGuard manual, jadi tidak bisa.
+          </p>
+        </div>
+
+        <div class="field">
+          <span>Status</span>
+          <p id="set-status" class="status-line">—</p>
+          <span class="field-row">
+            <button id="test-ip" type="button">Tes IP</button>
+            <span id="test-result" class="hint"></span>
+          </span>
+        </div>
+
+        <div class="danger-zone">
+          <button id="delete-account" type="button" class="danger">Hapus akun</button>
+          <span class="hint">Login, profil, dan konfigurasi VPN akun ini ikut dihapus.</span>
+        </div>
+      </div>
+    </section>
+
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+  <script src="main.js"></script>
+</body>
+</html>
