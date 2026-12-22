@@ -142,6 +142,23 @@ claim a DMG exists before the CI artifact does.
   app-private `vault/vpn-<id>.conf`; per-account configs from the
   old build migrate to profiles on first run. Private keys never
   reach UI/logs/git; engine errors are classified, never echoed.
+- **Approval notifications + sidebar badges** (owner approved
+  2026-12-22): poll every 4s for a visible approve/allow button
+  with approval wording in the surrounding card; on appearance post
+  a high-importance sounding notification (channel
+  `zdeck-approvals`, POST_NOTIFICATIONS requested). Other awake
+  accounts stay alive as hidden watcher WebViews (own profile) so
+  a reply/approval waiting there shows a red number badge in the
+  sidebar; sleeping accounts are not watched, and nothing works
+  once the app is closed entirely — tell the owner those limits.
+  Toggle in Notifikasi; re-arm after two empty polls.
+- **Owner-approved Android extras (2026-12-22):** automatic update
+  check on launch (silent unless a newer android-build exists),
+  remember last opened account, reload button in the top bar,
+  dark/light follows the phone (palette + WebView force-dark),
+  downloads land in the phone's normal Downloads folder (public
+  DIRECTORY_DOWNLOADS / MediaStore Downloads for blob/data, never
+  a custom app folder).
 - **No user-agent spoofing** for Google sign-in; default UA only.
   Gmail sign-in in Android WebView is unproven until the owner
   tries it on their phone.

@@ -4,21 +4,31 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.app.Notification
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -37,11 +47,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.wireguard.android.backend.Tunnel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import android.content.ContentValues
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -59,6 +71,12 @@ import java.util.concurrent.Executors
  * manage VPN profiles, then Privasi / Tes kebocoran / Bahasa /
  * Pembaruan / Diagnostik / Unduhan / Notifikasi / Ulangi tour.
  * No bottom navigation bar, no group chat, no group-chat button.
+ *
+ * Approval notifications (owner request 2026-12-22): the open
+ * account's page is polled for an approval/permission card; when
+ * one appears the phone posts a sounding notification. Only the
+ * account currently open is watched, and only while the app has
+ * not been closed entirely.
  *
  * Isolation: each account owns an AndroidX WebView profile
  * (MULTI_PROFILE) — cookies/storage/cache fully separate. If the
@@ -91,14 +109,14 @@ class MainActivity : Activity() {
 
     enum class VpnStatus { DIRECT, CONNECTING, CONNECTED, FAILED }
 
-    private val bg = Color.parseColor("#0E141C")
-    private val surface = Color.parseColor("#141B23")
-    private val surface2 = Color.parseColor("#1C2531")
-    private val border = Color.parseColor("#2A3648")
-    private val textMain = Color.parseColor("#EDF1F6")
-    private val textDim = Color.parseColor("#94A3B5")
+    private var bg = Color.parseColor("#0E141C")
+    private var surface = Color.parseColor("#141B23")
+    private var surface2 = Color.parseColor("#1C2531")
+    private var border = Color.parseColor("#2A3648")
+    private var textMain = Color.parseColor("#EDF1F6")
+    private var textDim = Color.parseColor("#94A3B5")
     private val accent = Color.parseColor("#2563EB")
-    private val accentText = Color.parseColor("#60A5FA")
+    private var accentText = Color.parseColor("#60A5FA")
     private val warn = Color.parseColor("#FCD34D")
     private val danger = Color.parseColor("#FB7185")
     private val green = Color.parseColor("#4ADE80")
@@ -121,6 +139,14 @@ class MainActivity : Activity() {
     private var exitIp: String? = null
     private var vpnGen = 0
     private var language = "id"
+    private var approvalNotify = true
+    private var lastAccountId: String? = null
+    private var darkMode = true
+    private val badges = mutableMapOf<String, Int>()
+    private val watchers = mutableMapOf<String, WebView>()
+    private lateinit var watcherContainer: FrameLayout
+    private val approvalSeen = mutableMapOf<String, String>()
+    private val approvalEmptyPolls = mutableMapOf<String, Int>()
 
     private lateinit var nameView: TextView
     private lateinit var vpnView: TextView
@@ -140,6 +166,68 @@ class MainActivity : Activity() {
         const val REQ_FILE_CHOOSER = 41
         const val REQ_IMPORT_CONF = 42
         const val REQ_VPN_CONSENT = 43
+
+        const val REQ_NOTIFICATIONS = 44
+        const val APPROVAL_CHANNEL = "zdeck-approvals"
+        const val APPROVAL_NOTIFICATION_ID = 1001
+        const val APPROVAL_POLL_MS = 4000L
+        // Approval-card detector run on the open account's page.
+        // A visible approve/allow button + approval wording in the
+        // surrounding card. Returns a signature, "" when absent.
+        val APPROVAL_JS = """
+            (function () {
+              try {
+                var strong = ['approve','allow once','allow','always allow',
+                  'setujui','izinkan sekali','izinkan','selalu izinkan',
+                  'ya, izinkan','yes, allow'];
+                var words = ['approval','approve','permission','allow',
+                  'persetujuan','setujui','izin','izinkan'];
+                var els = document.querySelectorAll(
+                  'button,[role="button"],input[type="button"],input[type="submit"]');
+                for (var i = 0; i < els.length; i++) {
+                  var el = els[i];
+                  var r = el.getBoundingClientRect();
+                  if (r.width < 8 || r.height < 8) continue;
+                  var st = window.getComputedStyle(el);
+                  if (st.display === 'none' || st.visibility === 'hidden') continue;
+                  var label = (el.innerText || el.value ||
+                    el.getAttribute('aria-label') || '')
+                    .trim().toLowerCase().replace(/\s+/g, ' ');
+                  if (!label || label.length > 40) continue;
+                  var isStrong = strong.indexOf(label) >= 0;
+                  if (!isStrong) continue;
+                  var node = el, ctx = '';
+                  for (var d = 0; d < 7 && node; d++) {
+                    node = node.parentElement;
+                    if (!node) break;
+                    var txt = (node.innerText || '').trim()
+                      .toLowerCase().replace(/\s+/g, ' ');
+                    if (txt.length > 30 && txt.length < 2500) { ctx = txt; break; }
+                  }
+                  var hasWord = words.some(function (w) {
+                    return ctx.indexOf(w) >= 0;
+                  });
+                  if (hasWord || label === 'allow once' ||
+                      label === 'izinkan sekali') {
+                    return ('A|' + label + '|' + ctx.slice(0, 180));
+                  }
+                }
+                // Balasan menunggu: angka di judul tab / penanda unread.
+                var m = (document.title || '').match(/^\((\d+)\)/);
+                if (m) return 'R|' + m[1];
+                var un = document.querySelectorAll(
+                  '[aria-label*="unread" i],[class*="unread" i]');
+                for (var k = 0; k < un.length; k++) {
+                  var ur = un[k].getBoundingClientRect();
+                  if (ur.width < 4 || ur.height < 4) continue;
+                  var ut = (un[k].innerText || '').trim();
+                  var n = parseInt(ut, 10);
+                  return 'R|' + (isNaN(n) ? 1 : n);
+                }
+                return '';
+              } catch (e) { return ''; }
+            })()
+        """.trimIndent()
         val PIXEL_HOSTS = listOf("fbthirdpartypixel.com", "connect.facebook.net")
         val IN_APP_SUFFIXES = listOf(
             "muse.ai",
@@ -209,6 +297,8 @@ class MainActivity : Activity() {
                 vpnEnabled = o.optBoolean("vpnEnabled", false)
                 selectedProfileId = o.optString("selectedProfileId").ifBlank { null }
                 language = o.optString("language", "id")
+                approvalNotify = o.optBoolean("approvalNotify", true)
+                lastAccountId = o.optString("lastAccountId").ifBlank { null }
                 val arr = o.optJSONArray("profiles") ?: JSONArray()
                 profiles = MutableList(arr.length()) { i ->
                     val p = arr.getJSONObject(i)
@@ -257,6 +347,8 @@ class MainActivity : Activity() {
                 .put("vpnEnabled", vpnEnabled)
                 .put("selectedProfileId", selectedProfileId ?: "")
                 .put("language", language)
+                .put("approvalNotify", approvalNotify)
+                .put("lastAccountId", lastAccountId ?: "")
                 .put("profiles", arr)
                 .toString()
         )
@@ -321,8 +413,33 @@ class MainActivity : Activity() {
 
     // ---------- lifecycle ----------
 
+    /** Mode gelap/terang mengikuti HP. */
+    private fun applyPhoneTheme() {
+        val night = resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK
+        darkMode = night == Configuration.UI_MODE_NIGHT_YES
+        if (darkMode) {
+            bg = Color.parseColor("#0E141C")
+            surface = Color.parseColor("#141B23")
+            surface2 = Color.parseColor("#1C2531")
+            border = Color.parseColor("#2A3648")
+            textMain = Color.parseColor("#EDF1F6")
+            textDim = Color.parseColor("#94A3B5")
+            accentText = Color.parseColor("#60A5FA")
+        } else {
+            bg = Color.parseColor("#F4F6F9")
+            surface = Color.parseColor("#FFFFFF")
+            surface2 = Color.parseColor("#E9EEF4")
+            border = Color.parseColor("#C9D4E2")
+            textMain = Color.parseColor("#14202E")
+            textDim = Color.parseColor("#5B6B7D")
+            accentText = Color.parseColor("#1D4ED8")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyPhoneTheme()
         loadAccounts()
         loadSettings()
         systemTunnel = SystemTunnel(this)
@@ -344,9 +461,17 @@ class MainActivity : Activity() {
                 }
             }
         }
+        createApprovalChannel()
+        requestNotificationPermission()
         buildUi()
+        startApprovalWatch()
+        // Cek update otomatis, diam saja kalau sudah terbaru/gagal.
+        mainHandler.postDelayed({ checkUpdates(manual = false) }, 5_000)
         if (vpnEnabled) vpnStatus = VpnStatus.CONNECTING
-        val first = accounts.firstOrNull { !it.sleeping } ?: accounts.firstOrNull()
+        // Ingat akun terakhir dibuka.
+        val first = accounts.firstOrNull { it.id == lastAccountId && !it.sleeping }
+            ?: accounts.firstOrNull { !it.sleeping }
+            ?: accounts.firstOrNull()
         if (first != null) openAccount(first.id)
         if (vpnEnabled) {
             connectVpn()
@@ -356,6 +481,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(approvalWatch)
+        stopWatchers()
         generation++
         vpnGen++
         // The system VPN belongs to the app; leaving it up after the
@@ -383,6 +510,159 @@ class MainActivity : Activity() {
         }
         @Suppress("DEPRECATION")
         super.onBackPressed()
+    }
+
+
+    // ---------- approval notifications ----------
+
+    private fun createApprovalChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val channel = NotificationChannel(
+            APPROVAL_CHANNEL,
+            t("Persetujuan Muse", "Muse approvals"),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = t(
+                "Bunyi saat kartu approval muncul di akun yang lagi dibuka.",
+                "Sounds when an approval card appears on the open account.",
+            )
+            enableVibration(true)
+        }
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(channel)
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATIONS,
+            )
+        }
+    }
+
+    private val approvalWatch = object : Runnable {
+        override fun run() {
+            pollApprovalCard()
+            mainHandler.postDelayed(this, APPROVAL_POLL_MS)
+        }
+    }
+
+    private fun startApprovalWatch() {
+        mainHandler.removeCallbacks(approvalWatch)
+        mainHandler.postDelayed(approvalWatch, APPROVAL_POLL_MS)
+    }
+
+    /**
+     * Look for an approval/permission card on the open account's
+     * real page: a visible Approve/Allow-style button whose nearby
+     * card text talks about approval/permission. Chat history merely
+     * mentioning approvals has no such button, so it stays quiet.
+     * Returns a signature string, empty when no card is present.
+     */
+    private fun pollApprovalCard() {
+        // Akun aktif + akun lain yang diawasi di belakang (badge).
+        val targets = mutableListOf<Pair<Account, WebView>>()
+        active()?.let { a -> engine?.let { targets.add(a to it) } }
+        for ((id, wv) in watchers) {
+            accounts.firstOrNull { it.id == id }?.let { targets.add(it to wv) }
+        }
+        for ((account, wv) in targets) {
+            if (account.sleeping || vpnBlocked) continue
+            wv.evaluateJavascript(APPROVAL_JS) { raw ->
+                val signature = try {
+                    if (raw.isNullOrBlank() || raw == "null") ""
+                    else JSONObject("{\"v\":" + raw + "}").optString("v", "")
+                } catch (_: Exception) {
+                    ""
+                }
+                handleWatchSignal(account, signature)
+            }
+        }
+    }
+
+    private fun handleWatchSignal(account: Account, signature: String) {
+        if (signature.isBlank()) {
+            val empty = (approvalEmptyPolls[account.id] ?: 0) + 1
+            approvalEmptyPolls[account.id] = empty
+            if (empty >= 2) {
+                approvalSeen.remove(account.id)
+                if (badges.remove(account.id) != null) renderSidebar()
+            }
+            return
+        }
+        approvalEmptyPolls[account.id] = 0
+        val isApproval = signature.startsWith("A|")
+        val count = if (isApproval) 1
+            else signature.removePrefix("R|").toIntOrNull() ?: 1
+        if (account.id != activeId && badges[account.id] != count) {
+            badges[account.id] = count
+            renderSidebar()
+        }
+        if (!isApproval || !approvalNotify) return
+        if (signature == approvalSeen[account.id]) return
+        approvalSeen[account.id] = signature
+        notifyApproval(account.name)
+    }
+
+    /** Halaman akun lain tetap hidup di belakang buat badge. */
+    private fun startWatchers() {
+        stopWatchers()
+        if (!multiProfileSupported() || vpnBlocked) return
+        if (!::watcherContainer.isInitialized) return
+        for (a in accounts) {
+            if (a.id == activeId || a.sleeping) continue
+            val wv = makeWebView(a, watcher = true)
+            watchers[a.id] = wv
+            watcherContainer.addView(
+                wv, FrameLayout.LayoutParams(dp(360), dp(640)),
+            )
+            wv.loadUrl("https://muse.ai/")
+        }
+    }
+
+    private fun stopWatchers() {
+        for ((_, wv) in watchers) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.destroy()
+        }
+        watchers.clear()
+    }
+
+    private fun notifyApproval(accountName: String) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(this, APPROVAL_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(
+                t("Ada approval di $accountName", "Approval needed in $accountName")
+            )
+            .setContentText(
+                t(
+                    "Kartu persetujuan muncul. Ketuk buat membuka Z Deck.",
+                    "An approval card appeared. Tap to open Z Deck.",
+                )
+            )
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(APPROVAL_NOTIFICATION_ID + (accountName.hashCode() and 0x3FF), notification)
+        } catch (_: Exception) {
+            // Permission denied: the in-app card is still there.
+        }
     }
 
     private fun buildUi() {
@@ -419,6 +699,25 @@ class MainActivity : Activity() {
         nameView = label("Z Deck", 18f, textMain, true)
         topBar.addView(nameView)
         topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        topBar.addView(
+            TextView(this).apply {
+                text = "\u21BB"
+                textSize = 20f
+                setTextColor(textMain)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(2), dp(10), dp(2))
+                contentDescription = t("Muat ulang", "Reload")
+                setOnClickListener {
+                    val wv = engine
+                    if (wv != null) {
+                        wv.reload()
+                        toast(t("Memuat ulang halaman…", "Reloading page…"))
+                    } else {
+                        activeId?.let { openAccount(it) }
+                    }
+                }
+            },
+        )
         vpnView = label("", 13f, textDim, true)
         topBar.addView(vpnView)
         column.addView(topBar)
@@ -436,6 +735,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
+        watcherContainer = FrameLayout(this).apply {
+            visibility = View.INVISIBLE
+        }
+        stage.addView(watcherContainer, FrameLayout.LayoutParams(dp(1), dp(1)))
         overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -551,7 +854,7 @@ class MainActivity : Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = rounded(
-                    if (selected) Color.parseColor("#16233A") else surface2,
+                    surface2,
                     if (selected) accent else border, 12,
                 )
                 setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -564,12 +867,37 @@ class MainActivity : Activity() {
                     if (a.id != activeId) openAccount(a.id)
                 }
             }
-            row.addView(label(a.name, 16f, textMain, true))
+            val nameRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            nameRow.addView(label(a.name, 16f, textMain, true))
+            val badgeCount = badges[a.id] ?: 0
+            if (badgeCount > 0 && !selected) {
+                nameRow.addView(
+                    label(
+                        badgeCount.toString(), 12f, Color.WHITE, true,
+                    ).apply {
+                        gravity = Gravity.CENTER
+                        background = rounded(Color.parseColor("#DC2626"), null, 999)
+                        setPadding(dp(8), dp(1), dp(8), dp(1))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { leftMargin = dp(8) }
+                    },
+                )
+            }
+            row.addView(nameRow)
             row.addView(
                 label(
                     when {
                         a.sleeping -> t("Tidur", "Sleeping")
                         selected -> t("Aktif", "Active")
+                        (badges[a.id] ?: 0) > 0 -> t(
+                            "Ada balasan/approval menunggu",
+                            "Reply/approval waiting",
+                        )
                         else -> t("Ketuk buat buka", "Tap to open")
                     },
                     12f, textDim,
@@ -873,6 +1201,9 @@ class MainActivity : Activity() {
         val account = accounts.firstOrNull { it.id == id } ?: return
         generation++
         activeId = id
+        lastAccountId = id
+        saveSettings()
+        badges.remove(id)
         teardownEngine()
         renderSidebar()
         refreshStatus()
@@ -921,9 +1252,11 @@ class MainActivity : Activity() {
 
         hideOverlay()
         createEngine(account)
+        startWatchers()
     }
 
     private fun teardownEngine() {
+        stopWatchers()
         engine?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.stopLoading()
@@ -943,7 +1276,7 @@ class MainActivity : Activity() {
         "zdeck" + accountId.replace("-", "")
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun makeWebView(account: Account): WebView {
+    private fun makeWebView(account: Account, watcher: Boolean = false): WebView {
         val wv = WebView(this)
         // Isolated profile per account, set before any content loads.
         ProfileStore.getInstance().getOrCreateProfile(profileName(account.id))
@@ -959,10 +1292,20 @@ class MainActivity : Activity() {
             // Google's embedded-WebView sign-in rules.
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+            WebSettingsCompat.setForceDark(
+                wv.settings,
+                if (darkMode) WebSettingsCompat.FORCE_DARK_ON
+                else WebSettingsCompat.FORCE_DARK_OFF,
+            )
+        }
         wv.webViewClient = EngineClient(account.id)
-        wv.webChromeClient = EngineChrome(account)
-        wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            startDownload(url, userAgent, contentDisposition, mimeType)
+        if (!watcher) {
+            wv.webChromeClient = EngineChrome(account)
+            wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                startDownload(url, userAgent, contentDisposition, mimeType)
+            }
+            wv.addJavascriptInterface(DownloadBridge(), "ZDeckDownload")
         }
         return wv
     }
@@ -980,31 +1323,161 @@ class MainActivity : Activity() {
         wv.loadUrl("https://muse.ai/")
     }
 
+    private var downloadToken: String? = null
+    private var downloadName: String = "unduhan"
+
+    /**
+     * Downloads always land in the phone's normal Downloads folder
+     * (folder Unduhan), never a custom app folder: http(s) through
+     * DownloadManager's public Downloads directory, blob:/data:
+     * written through MediaStore Downloads.
+     */
     private fun startDownload(
         url: String, userAgent: String?, contentDisposition: String?, mimeType: String?,
     ) {
-        try {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
-                addRequestHeader("User-Agent", userAgent ?: "")
-                CookieManager.getInstance().getCookie(url)?.let {
-                    addRequestHeader("Cookie", it)
+        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+        when {
+            url.startsWith("blob:") -> {
+                val token = UUID.randomUUID().toString()
+                downloadToken = token
+                downloadName = fileName
+                val js = """
+                    (function () {
+                      fetch(${JSONObject.quote(url)})
+                        .then(function (r) { return r.blob(); })
+                        .then(function (b) {
+                          var reader = new FileReader();
+                          reader.onloadend = function () {
+                            var s = String(reader.result || '');
+                            var comma = s.indexOf(',');
+                            ZDeckDownload.saveBase64(
+                              ${JSONObject.quote(token)},
+                              ${JSONObject.quote(fileName)},
+                              b.type || ${JSONObject.quote(mimeType ?: "application/octet-stream")},
+                              comma >= 0 ? s.slice(comma + 1) : '');
+                          };
+                          reader.readAsDataURL(b);
+                        })
+                        .catch(function () {
+                          ZDeckDownload.saveBase64(
+                            ${JSONObject.quote(token)},
+                            ${JSONObject.quote(fileName)}, '', '');
+                        });
+                    })()
+                """.trimIndent()
+                engine?.evaluateJavascript(js, null)
+                toast(t("Mengunduh $fileName ke folder Unduhan…", "Downloading $fileName…"))
+            }
+            url.startsWith("data:") -> {
+                val comma = url.indexOf(',')
+                val meta = if (comma > 0) url.substring(5, comma) else ""
+                val data = if (comma > 0) url.substring(comma + 1) else ""
+                val mime = meta.substringBefore(';')
+                    .ifBlank { mimeType ?: "application/octet-stream" }
+                io.execute {
+                    val bytes = try {
+                        if (meta.contains("base64")) Base64.decode(data, Base64.DEFAULT)
+                        else Uri.decode(data).toByteArray()
+                    } catch (_: Exception) {
+                        ByteArray(0)
+                    }
+                    saveToDownloads(fileName, mime, bytes)
                 }
-                setTitle(fileName)
-                setDescription(t("Unduhan Z Deck", "Z Deck download"))
-                setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS, fileName,
+            }
+            else -> try {
+                val request = DownloadManager.Request(Uri.parse(url)).apply {
+                    setMimeType(mimeType)
+                    addRequestHeader("User-Agent", userAgent ?: "")
+                    CookieManager.getInstance().getCookie(url)?.let {
+                        addRequestHeader("Cookie", it)
+                    }
+                    setTitle(fileName)
+                    setDescription(t("Unduhan Z Deck", "Z Deck download"))
+                    setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                    )
+                    // Folder Unduhan HP biasa, bukan folder custom.
+                    setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_DOWNLOADS, fileName,
+                    )
+                }
+                getSystemService(DownloadManager::class.java).enqueue(request)
+                toast(t(
+                    "Mengunduh $fileName ke folder Unduhan.",
+                    "Downloading $fileName to Downloads.",
+                ))
+            } catch (e: Exception) {
+                toast(t("Unduhan gagal dimulai: ${e.message}", "Download failed: ${e.message}"))
+            }
+        }
+    }
+
+    /** One-time-token bridge for blob: downloads only. */
+    inner class DownloadBridge {
+        @JavascriptInterface
+        fun saveBase64(token: String, name: String, mime: String, base64: String) {
+            if (token != downloadToken) return
+            downloadToken = null
+            io.execute {
+                val bytes = try {
+                    if (base64.isBlank()) ByteArray(0)
+                    else Base64.decode(base64, Base64.DEFAULT)
+                } catch (_: Exception) {
+                    ByteArray(0)
+                }
+                saveToDownloads(
+                    name.ifBlank { downloadName },
+                    mime.ifBlank { "application/octet-stream" },
+                    bytes,
                 )
             }
-            val dm = getSystemService(DownloadManager::class.java)
-            dm.enqueue(request)
-            toast(t("Mengunduh $fileName ke folder Unduhan.", "Downloading $fileName."))
+        }
+    }
+
+    private fun saveToDownloads(fileName: String, mime: String, bytes: ByteArray) {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .ifBlank { "unduhan" }
+        try {
+            if (bytes.isEmpty()) throw IllegalStateException("file kosong")
+            if (bytes.size > 64 * 1024 * 1024) {
+                throw IllegalStateException("file terlalu besar")
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS,
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
+                ) ?: throw IllegalStateException("MediaStore menolak")
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("tidak bisa menulis file")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                dir.mkdirs()
+                File(dir, safeName).writeBytes(bytes)
+            }
+            mainHandler.post {
+                toast(t(
+                    "$safeName tersimpan di folder Unduhan.",
+                    "$safeName saved to Downloads.",
+                ))
+            }
         } catch (e: Exception) {
-            toast(t("Unduhan gagal dimulai: ${e.message}", "Download failed: ${e.message}"))
+            mainHandler.post {
+                toast(t("Unduhan gagal: ${e.message}", "Download failed: ${e.message}"))
+            }
         }
     }
 
@@ -1589,8 +2062,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun checkUpdates() {
-        toast(t("Mengecek pembaruan…", "Checking for updates…"))
+    private fun checkUpdates(manual: Boolean = true) {
+        if (manual) toast(t("Mengecek pembaruan…", "Checking for updates…"))
         io.execute {
             try {
                 val conn = URL(
@@ -1626,7 +2099,7 @@ class MainActivity : Activity() {
                 val (code, versionName) = appVersion()
                 mainHandler.post {
                     when {
-                        bestRun < 0 -> infoDialog(
+                        bestRun < 0 -> if (manual) infoDialog(
                             t("Pembaruan", "Updates"),
                             t(
                                 "Belum ada rilis Android yang terbaca. Versi terpasang: $versionName.",
@@ -1656,7 +2129,7 @@ class MainActivity : Activity() {
                                 .setNegativeButton(t("Nanti", "Later"), null)
                                 .show()
                         }
-                        else -> infoDialog(
+                        else -> if (manual) infoDialog(
                             t("Pembaruan", "Updates"),
                             t(
                                 "Sudah versi terbaru ($versionName).",
@@ -1667,7 +2140,7 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    infoDialog(
+                    if (manual) infoDialog(
                         t("Pembaruan", "Updates"),
                         t(
                             "Tidak bisa mengecek pembaruan sekarang: ${e.message}",
@@ -1712,7 +2185,7 @@ class MainActivity : Activity() {
             .setTitle(t("Unduhan", "Downloads"))
             .setMessage(
                 t(
-                    "File yang diunduh dari halaman Muse masuk folder Unduhan HP, lengkap dengan notifikasi selesai dari Android.",
+                    "File yang diunduh dari halaman Muse masuk folder Unduhan HP biasa (bukan folder custom), lengkap dengan notifikasi selesai dari Android.",
                     "Files downloaded from the Muse page go to the phone's Downloads folder, with Android's completion notification.",
                 )
             )
@@ -1728,15 +2201,38 @@ class MainActivity : Activity() {
     }
 
     private fun showNotifications() {
+        val stateText = if (approvalNotify) {
+            t("Notifikasi approval: NYALA.", "Approval notifications: ON.")
+        } else {
+            t("Notifikasi approval: MATI.", "Approval notifications: OFF.")
+        }
         AlertDialog.Builder(this)
             .setTitle(t("Notifikasi", "Notifications"))
             .setMessage(
-                t(
-                    "Z Deck tidak mengirim notifikasi sendiri. Yang muncul hanya ikon VPN dari Android selama tunnel menyala, dan notifikasi unduhan selesai.",
-                    "Z Deck sends no notifications of its own. Only Android's VPN icon while the tunnel is on, and download-complete notifications.",
+                stateText + "\n\n" + t(
+                    "Z Deck mengecek halaman Muse akun yang lagi dibuka dan akun lain yang tidak tidur. Begitu kartu approval/persetujuan muncul, HP bunyi notifikasi, dan akun lain yang ada balasan/approval menunggu dapat badge angka di sidebar. Aplikasinya jangan ditutup total. Selain itu hanya ikon VPN Android selama tunnel menyala, dan notifikasi unduhan selesai.",
+                    "Z Deck watches the open account and other awake accounts. When an approval card appears, the phone sounds a notification, and other accounts with a reply/approval waiting get a number badge in the sidebar. The app must not be closed entirely. Otherwise only Android's VPN icon and download-complete notifications.",
                 )
             )
             .setPositiveButton(
+                if (approvalNotify) t("Matikan", "Turn off")
+                else t("Nyalakan", "Turn on")
+            ) { _, _ ->
+                approvalNotify = !approvalNotify
+                approvalSeen.clear()
+                saveSettings()
+                if (approvalNotify) {
+                    createApprovalChannel()
+                    requestNotificationPermission()
+                    toast(t(
+                        "Notifikasi approval nyala.",
+                        "Approval notifications on.",
+                    ))
+                } else {
+                    toast(t("Notifikasi approval mati.", "Approval notifications off."))
+                }
+            }
+            .setNeutralButton(
                 t("Pengaturan notifikasi aplikasi", "App notification settings")
             ) { _, _ ->
                 try {
