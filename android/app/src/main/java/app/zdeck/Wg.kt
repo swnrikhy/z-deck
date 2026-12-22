@@ -18,6 +18,7 @@ object Wg {
         val address: List<String>,
         val dns: List<String>,
         val mtu: Int?,
+        val listenPort: Int?,
         val publicKey: String,
         val presharedKey: String?,
         val allowedIps: List<String>,
@@ -72,16 +73,22 @@ object Wg {
         var section = ""
         val iface = mutableMapOf<String, String>()
         val peer = mutableMapOf<String, String>()
-        var sawInterface = false
-        var sawPeer = false
+        var interfaceCount = 0
+        var peerCount = 0
         for (rawLine in text.removePrefix("\uFEFF").lines()) {
             // Strip trailing comments the way provider files use them.
             var line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
             if (line.startsWith("[")) {
                 section = line.trim('[', ']').trim().lowercase()
-                if (section == "interface") sawInterface = true
-                if (section == "peer") sawPeer = true
+                when (section) {
+                    "interface" -> interfaceCount++
+                    "peer" -> peerCount++
+                    else -> fail(
+                        "Bagian [$section] tidak dikenal. Config WireGuard hanya " +
+                            "[Interface] dan [Peer]."
+                    )
+                }
                 continue
             }
             val eq = line.indexOf('=')
@@ -93,13 +100,54 @@ object Wg {
             if (hash >= 0) value = value.substring(0, hash).trim()
             val semi = value.indexOf(" ;")
             if (semi >= 0) value = value.substring(0, semi).trim()
+            // Script/routing hooks from a file are never honoured.
+            if (key in setOf("preup", "postup", "predown", "postdown", "table", "saveconfig")) {
+                fail(
+                    "Baris \"$key\" ditolak demi keamanan " +
+                        "(perintah script/routing tidak boleh ditanam dari file)."
+                )
+            }
+            // AmneziaWG obfuscation is a different protocol flavour;
+            // say so plainly instead of failing mysteriously later.
+            if (key in setOf("jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4")) {
+                fail(
+                    "Ini config AmneziaWG, bukan WireGuard biasa, jadi tidak didukung. " +
+                        "Minta/download config WireGuard biasa dari provider."
+                )
+            }
+            // A file must not decide which apps enter the tunnel:
+            // IncludedApplications is injected by the app itself.
+            if (key in setOf("includedapplications", "excludedapplications")) continue
             when (section) {
-                "interface" -> if (key in setOf("privatekey", "address", "dns", "mtu")) iface[key] = value
-                "peer" -> if (key in setOf("publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive")) peer[key] = value
+                "interface" -> {
+                    if (key !in setOf("privatekey", "address", "dns", "mtu", "listenport")) {
+                        fail("Kunci \"$key\" di [Interface] tidak dikenal/ditolak.")
+                    }
+                    if (iface.put(key, value) != null) {
+                        fail("Kunci \"$key\" muncul dua kali di [Interface].")
+                    }
+                }
+                "peer" -> {
+                    if (key !in setOf(
+                            "publickey", "presharedkey", "allowedips",
+                            "endpoint", "persistentkeepalive",
+                        )
+                    ) {
+                        fail("Kunci \"$key\" di [Peer] tidak dikenal/ditolak.")
+                    }
+                    if (peer.put(key, value) != null) {
+                        fail("Kunci \"$key\" muncul dua kali di [Peer].")
+                    }
+                }
+                else -> fail("Baris di luar [Interface]/[Peer] tidak terbaca.")
             }
         }
-        if (!sawInterface) fail("File .conf tidak punya bagian [Interface].")
-        if (!sawPeer) fail("File .conf tidak punya bagian [Peer].")
+        if (interfaceCount != 1) {
+            fail("File .conf harus punya tepat satu bagian [Interface].")
+        }
+        if (peerCount != 1) {
+            fail("File .conf harus punya tepat satu bagian [Peer] (satu profil, satu lokasi).")
+        }
         val privateKey = iface["privatekey"] ?: fail("[Interface] tidak punya PrivateKey.")
         val address = splitList(iface["address"] ?: fail("[Interface] tidak punya Address."))
         if (address.isEmpty()) fail("[Interface] tidak punya Address.")
@@ -111,12 +159,27 @@ object Wg {
             privateKey = checkKey(privateKey, "PrivateKey"),
             address = address,
             dns = splitList(iface["dns"] ?: ""),
-            mtu = iface["mtu"]?.toIntOrNull(),
+            mtu = iface["mtu"]?.let {
+                val n = it.toIntOrNull()
+                if (n == null || n !in 576..9000) fail("MTU harus angka 576-9000.")
+                n
+            },
+            listenPort = iface["listenport"]?.let {
+                val n = it.toIntOrNull()
+                if (n == null || n !in 0..65535) fail("ListenPort harus angka 0-65535.")
+                n
+            },
             publicKey = checkKey(publicKey, "PublicKey"),
             presharedKey = peer["presharedkey"]?.let { checkKey(it, "PresharedKey") },
             allowedIps = allowed,
             endpoint = checkEndpoint(endpoint),
-            keepalive = peer["persistentkeepalive"]?.toIntOrNull() ?: 25,
+            keepalive = peer["persistentkeepalive"]?.let {
+                val n = it.toIntOrNull()
+                if (n == null || n !in 0..65535) {
+                    fail("PersistentKeepalive harus angka 0-65535.")
+                }
+                n
+            } ?: 25,
         )
     }
 
@@ -126,6 +189,7 @@ object Wg {
         lines += "PrivateKey = ${c.privateKey}"
         if (c.dns.isNotEmpty()) lines += "DNS = ${c.dns.joinToString(", ")}"
         c.mtu?.let { lines += "MTU = $it" }
+        c.listenPort?.let { lines += "ListenPort = $it" }
         return lines
     }
 
@@ -143,21 +207,43 @@ object Wg {
     fun canonicalConf(c: Conf): String =
         (interfaceLines(c) + "" + peerLines(c) + "").joinToString("\n")
 
+    private fun isIpLiteral(value: String): Boolean {
+        val v = value.trim()
+        if (v.matches(Regex("\\d{1,3}(\\.\\d{1,3}){3}"))) {
+            return v.split('.').all { it.toInt() <= 255 }
+        }
+        return v.contains(':') && v.matches(Regex("[0-9a-fA-F:]+"))
+    }
+
     /**
-     * wireproxy config: userspace WireGuard exposed as a SOCKS5 proxy
-     * on localhost only. CheckAlive feeds the /readyz health endpoint,
-     * which reports ready only after a real pong through the tunnel.
+     * Runtime config for the official WireGuard GoBackend.
+     *
+     * IncludedApplications is always injected here with this app's
+     * own package, whatever the imported file carried (the parser
+     * strips those keys), so only Z Deck traffic enters the tunnel.
+     * DNS entries that are hostnames are dropped (the engine wants
+     * IP literals); with no usable DNS a public resolver is used
+     * through the tunnel instead of leaking queries outside it.
+     * Contains the private key: hand to Config.parse only, never
+     * show, log, or store this text.
      */
-    fun wireproxyConf(c: Conf, socksPort: Int): String {
-        require(socksPort in 1..65535) { "Port SOCKS5 lokal tidak valid." }
-        val lines = interfaceLines(c).toMutableList()
-        lines += "CheckAlive = 1.1.1.1"
-        lines += "CheckAliveInterval = 15"
+    fun runtimeConf(c: Conf, ownPackage: String): String {
+        require(
+            ownPackage.matches(
+                Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
+            )
+        ) { "Nama package tidak valid." }
+        val dns = c.dns.filter { isIpLiteral(it) }
+            .ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+        val lines = mutableListOf("[Interface]")
+        lines += "PrivateKey = ${c.privateKey}"
+        lines += "Address = ${c.address.joinToString(", ")}"
+        lines += "DNS = ${dns.joinToString(", ")}"
+        c.mtu?.let { lines += "MTU = $it" }
+        c.listenPort?.let { lines += "ListenPort = $it" }
+        lines += "IncludedApplications = $ownPackage"
         lines += ""
         lines += peerLines(c)
-        lines += ""
-        lines += "[Socks5]"
-        lines += "BindAddress = 127.0.0.1:$socksPort"
         lines += ""
         return lines.joinToString("\n")
     }

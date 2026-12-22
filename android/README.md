@@ -3,26 +3,38 @@
 Banyak akun Muse dalam satu aplikasi HP. Halaman muse.ai asli
 tiap akun tampil di dalam aplikasi (bukan chat buatan sendiri),
 bar atas gelap berisi ikon hamburger, nama akun aktif, dan status
-VPN terhubung hijau di kanan; hamburger membuka sidebar daftar
-akun buat gonta-ganti tanpa login ulang, tanpa navigasi bawah.
-Sesi tiap akun
-kepisah total lewat profil WebView AndroidX, pengaturan satu panel
-terpusat, tanpa grup chat.
+VPN terhubung hijau di kanan. Hamburger membuka sidebar: daftar
+akun buat gonta-ganti tanpa login ulang, lalu pengaturan konsep
+Muse Deck — Jalur internet (status VPN, IP keluar, nama profil,
+saklar VPN, Impor file .conf, Kelola profil VPN), lalu Pengaturan:
+Privasi, Tes kebocoran, Bahasa, Pembaruan, Diagnostik, Unduhan,
+Notifikasi, Ulangi tour. Tanpa navigasi bawah, tanpa grup chat.
+Sesi tiap akun kepisah total lewat profil WebView AndroidX.
 
-## VPN: batas jujur Android
+## VPN: satu buat seluruh aplikasi
 
-Di Mac tiap akun tunnel-nya jalan barengan. Di Android proxy
-WebView berlaku se-proses, jadi rute VPN mengikuti akun yang sedang
-dibuka: buka Zoe, rute Singapura dipakai; pindah ke Luca, rute
-diganti Amerika sebelum halamannya dimuat. Akun yang tidak dibuka
-ditahan, tidak bocor ke IP asli. Fail-closed tetap: mode WireGuard
-dibuka hanya setelah tunnel hidup dan IP keluar terbukti beda dari
-IP langsung.
+Settingan tidak satu-satu per user. Satu VPN sistem Android buat
+seluruh aplikasi: semua akun lewat jalur VPN yang sama, profil
+`.conf` dipilih sekali di sidebar. Mesinnya library resmi
+WireGuard (GoBackend di belakang VpnService), jalur yang sama
+dengan Muse Deck dan terbukti nyambung di HP pemilik. Hanya
+trafik Z Deck yang masuk tunnel (`IncludedApplications` package
+sendiri disuntikkan aplikasi, file impor tidak bisa menentukan
+aplikasi lain); aplikasi lain di HP tetap IP aslinya. Android
+hanya mengizinkan satu VPN aktif, jadi VPN ini menggantikan VPN
+aplikasi lain selama menyala, dan Android minta izin VPN sekali
+saat pertama dinyalakan.
 
-Mesin tunnelnya wireproxy (userspace WireGuard) yang dibundel CI
-sebagai `jniLibs/arm64-v8a/libwireproxy.so` dari rilis resmi
-linux_arm64 yang SHA-256-nya dipin; binary tidak pernah masuk git.
-APK khusus arm64.
+Fail-closed tetap: selama VPN menyala tapi IP keluar belum
+terbukti beda dari IP langsung, halaman akun ditahan dan tidak
+dibuka lewat IP asli. Tunnel putus di tengah jalan juga langsung
+menahan akun.
+
+Catatan: mesin wireproxy versi sebelumnya berhenti langsung di
+Android karena binary linux_arm64 resminya bukan PIE dan Android
+menolak menjalankannya; itu sebabnya mesinnya diganti VPN sistem.
+Workflow build masih membundel binary itu (tidak dipakai) sampai
+file workflow bisa diedit lewat browser.
 
 ## Login Gmail: risiko terbesar
 

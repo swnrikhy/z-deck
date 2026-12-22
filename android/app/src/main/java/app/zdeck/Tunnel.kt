@@ -1,167 +1,162 @@
 package app.zdeck
 
 import android.content.Context
-import java.io.File
+import android.content.Intent
+import android.net.VpnService
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
+import java.io.BufferedReader
+import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ServerSocket
 import java.net.URL
 
 /**
- * wireproxy lifecycle + public-IP probing, ported from tunnel.rs.
+ * System VPN engine for Z Deck Android: the official WireGuard
+ * embeddable tunnel library (GoBackend) behind Android's
+ * VpnService, the same route the owner's Muse Deck used.
  *
- * Android difference (honest): WebView proxy settings are
- * process-wide and Android allows one system VPN, so tunnels cannot
- * run per account simultaneously like macOS. The route follows the
- * account currently open: one wireproxy at a time, started before
- * that account's page loads, stopped when switching away. Accounts
- * not open load nothing, so nothing leaks through another route.
- * Fail-closed: WireGuard mode starts blocked and opens only after
- * the tunnel health check passes AND the exit IP is proven different
- * from the direct IP. Never fall back to the real IP.
+ * One global tunnel for the whole app (owner decision 2026-12-22,
+ * supersedes the per-account wireproxy route): every account shares
+ * the selected VPN profile. The runtime config always carries
+ * IncludedApplications=<this package>, so only Z Deck traffic
+ * enters the tunnel and other apps keep their own IP. Android
+ * allows one active VPN; turning this on replaces another app's VPN
+ * while it runs.
  *
- * The wireproxy binary ships as jniLibs/arm64-v8a/libwireproxy.so
- * (fetched and SHA-256 verified in CI, never committed) so Android
- * extracts it to nativeLibraryDir where it can be executed.
- * Runtime configs contain the private key: app-private files only,
- * deleted on stop. Engine stderr is never surfaced.
+ * Why not wireproxy here: the bundled linux_arm64 wireproxy binary
+ * is a non-PIE ET_EXEC executable, which Android refuses to exec
+ * (the "Mesin VPN berhenti langsung" failure on the owner's phone,
+ * 2026-12-22). GoBackend ships a proper Android build instead.
  */
-class Tunnel private constructor(
-    private val process: Process,
-    val socksPort: Int,
-    private val configFile: File,
-) {
-    fun processExited(): Boolean = try {
-        process.exitValue()
-        true
-    } catch (e: IllegalThreadStateException) {
+class SystemTunnel(context: Context) {
+    private val appContext = context.applicationContext
+    private val backend = GoBackend(appContext)
+
+    /** Called by the library when the tunnel state changes. */
+    var onStateChanged: ((Tunnel.State) -> Unit)? = null
+
+    private val tunnel = object : Tunnel {
+        override fun getName(): String = TUNNEL_NAME
+        override fun onStateChange(newState: Tunnel.State) {
+            onStateChanged?.invoke(newState)
+        }
+    }
+
+    /**
+     * VPN consent intent, or null when permission is already
+     * granted. The activity launches it once before the first start.
+     */
+    fun prepareIntent(): Intent? = VpnService.prepare(appContext)
+
+    /**
+     * Start the tunnel with a runtime config built by
+     * [Wg.runtimeConf]. Blocking: call from a background thread.
+     * Throws with a plain Indonesian message on failure; the message
+     * never contains config values or keys.
+     */
+    fun start(runtimeConf: String) {
+        val config = try {
+            Config.parse(BufferedReader(StringReader(runtimeConf)))
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Config ditolak mesin WireGuard (${safeReason(e)}). " +
+                    "Impor ulang file .conf asli dari provider, jangan diubah isinya."
+            )
+        }
+        try {
+            backend.setState(tunnel, Tunnel.State.UP, config)
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Tunnel VPN gagal dinyalakan (${safeReason(e)}). " +
+                    "Coba lagi, atau periksa apakah VPN aplikasi lain sedang aktif."
+            )
+        }
+    }
+
+    /** Stop the tunnel. Safe when already down. Background thread. */
+    fun stop() {
+        try {
+            backend.setState(tunnel, Tunnel.State.DOWN, null)
+        } catch (_: Exception) {
+            // Already down / backend not ready: end state stays down.
+        }
+    }
+
+    fun isUp(): Boolean = try {
+        backend.getState(tunnel) == Tunnel.State.UP
+    } catch (_: Exception) {
         false
     }
 
-    fun stop() {
-        try {
-            process.destroy()
-        } catch (_: Exception) {
-        }
-        try {
-            configFile.delete()
-        } catch (_: Exception) {
+    /**
+     * Library errors can echo config fragments; keep only a short
+     * reason class, never the raw text, so keys cannot leak to UI.
+     */
+    private fun safeReason(e: Exception): String {
+        val m = (e.message ?: "").lowercase()
+        return when {
+            "permission" in m || "consent" in m || "not authorized" in m ->
+                "izin VPN Android belum diberikan"
+            "endpoint" in m -> "alamat server (Endpoint) tidak terbaca"
+            "key" in m -> "kunci di config tidak valid"
+            "address" in m -> "Address di config tidak valid"
+            "dns" in m -> "DNS di config tidak valid"
+            "allowedips" in m || "allowed ips" in m -> "AllowedIPs tidak valid"
+            else -> e.javaClass.simpleName
         }
     }
 
     companion object {
-        fun freePort(): Int = ServerSocket(0).use { it.localPort }
+        private const val TUNNEL_NAME = "zdeck"
+    }
+}
 
-        private fun binaryPath(context: Context): File =
-            File(context.applicationInfo.nativeLibraryDir, "libwireproxy.so")
+/** Public-IP probing for exit-IP proof and the leak test. */
+object IpProbe {
+    private val ENDPOINTS = listOf(
+        "https://api.ipify.org",
+        "https://api64.ipify.org",
+        "https://icanhazip.com",
+    )
 
-        /**
-         * Start wireproxy with the generated config and wait until
-         * /readyz reports the tunnel alive (real pong through the
-         * tunnel). Caller still proves the exit IP changed.
-         * Blocking: call from a background thread.
-         */
-        fun start(context: Context, accountId: String, configText: String, socksPort: Int): Tunnel {
-            val binary = binaryPath(context)
-            if (!binary.exists()) {
-                throw IllegalStateException(
-                    "Mesin VPN (wireproxy) tidak ditemukan di dalam aplikasi. Install ulang Z Deck dari APK yang utuh."
-                )
-            }
-            val runtimeDir = File(context.filesDir, "runtime").apply { mkdirs() }
-            val configFile = File(runtimeDir, "$accountId.conf")
-            configFile.writeText(configText)
-            val healthPort = freePort()
-            val process = try {
-                ProcessBuilder(
-                    binary.absolutePath,
-                    "-c", configFile.absolutePath,
-                    "-i", "127.0.0.1:$healthPort",
-                )
-                    .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
-                    .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
-                    .redirectError(ProcessBuilder.Redirect.to(File("/dev/null")))
-                    .apply {
-                        environment()["GOMEMLIMIT"] = "32MiB"
-                        environment()["GOGC"] = "50"
-                    }
-                    .start()
+    /**
+     * Public IP as seen right now (through the tunnel while it is
+     * up, because only this app's traffic enters it). Blocking:
+     * background thread only.
+     */
+    fun probe(): String {
+        var lastError = ""
+        for (endpoint in ENDPOINTS) {
+            try {
+                val conn = URL(endpoint).openConnection() as HttpURLConnection
+                conn.connectTimeout = 5_000
+                conn.readTimeout = 6_000
+                conn.setRequestProperty("User-Agent", "ZDeck/0.1")
+                val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                conn.disconnect()
+                InetAddress.getByName(body)
+                if (body.matches(Regex("[0-9a-fA-F.:]+"))) return body
+                lastError = "$endpoint membalas sesuatu yang bukan alamat IP."
             } catch (e: Exception) {
-                configFile.delete()
-                throw IllegalStateException("Tidak bisa menjalankan mesin VPN: ${e.message}")
-            }
-            val tunnel = Tunnel(process, socksPort, configFile)
-            val deadline = System.currentTimeMillis() + 25_000
-            while (true) {
-                if (tunnel.processExited()) {
-                    tunnel.stop()
-                    throw IllegalStateException(
-                        "Mesin VPN berhenti langsung. Konfigurasi .conf mungkin tidak diterima server, atau jaringan ini memblokir UDP."
-                    )
-                }
-                if (healthReady(healthPort)) return tunnel
-                if (System.currentTimeMillis() > deadline) {
-                    tunnel.stop()
-                    throw IllegalStateException(
-                        "Tunnel VPN tidak kunjung tersambung dalam 25 detik. Cek apakah jaringan ini mengizinkan UDP, atau coba lokasi/port lain dari provider."
-                    )
-                }
-                Thread.sleep(300)
+                lastError = e.message ?: e.javaClass.simpleName
             }
         }
+        throw IllegalStateException("Tidak bisa mengecek IP publik ($lastError).")
+    }
 
-        private fun healthReady(port: Int): Boolean = try {
-            val conn = URL("http://127.0.0.1:$port/readyz").openConnection() as HttpURLConnection
-            conn.connectTimeout = 800
-            conn.readTimeout = 800
-            conn.requestMethod = "GET"
-            val ok = conn.responseCode == 200
-            conn.disconnect()
-            ok
-        } catch (_: Exception) {
-            false
-        }
-
-        private val IP_ENDPOINTS = listOf(
-            "https://api.ipify.org",
-            "https://api64.ipify.org",
-            "https://icanhazip.com",
-        )
-
-        /**
-         * Public IP seen directly (socksPort null) or through the
-         * tunnel SOCKS5. Blocking: background thread only.
-         */
-        fun probeIp(socksPort: Int?): String {
-            var lastError = ""
-            for (endpoint in IP_ENDPOINTS) {
-                try {
-                    val url = URL(endpoint)
-                    val conn = if (socksPort != null) {
-                        val proxy = Proxy(
-                            Proxy.Type.SOCKS,
-                            InetSocketAddress("127.0.0.1", socksPort),
-                        )
-                        url.openConnection(proxy) as HttpURLConnection
-                    } else {
-                        url.openConnection() as HttpURLConnection
-                    }
-                    conn.connectTimeout = 5_000
-                    conn.readTimeout = 6_000
-                    conn.setRequestProperty("User-Agent", "ZDeck/0.1")
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
-                    conn.disconnect()
-                    // Validate it parses as an IP literal.
-                    InetAddress.getByName(body)
-                    if (body.matches(Regex("[0-9a-fA-F.:]+"))) return body
-                    lastError = "$endpoint membalas sesuatu yang bukan alamat IP."
-                } catch (e: Exception) {
-                    lastError = e.message ?: e.javaClass.simpleName
-                }
+    /** Probe with retries while a fresh tunnel handshakes. */
+    fun probeWithRetry(attempts: Int = 8, delayMs: Long = 2_500): String {
+        var last: Exception? = null
+        repeat(attempts) { i ->
+            try {
+                return probe()
+            } catch (e: Exception) {
+                last = e
+                if (i < attempts - 1) Thread.sleep(delayMs)
             }
-            throw IllegalStateException("Tidak bisa mengecek IP publik ($lastError).")
         }
+        throw last ?: IllegalStateException("Tidak bisa mengecek IP publik.")
     }
 }

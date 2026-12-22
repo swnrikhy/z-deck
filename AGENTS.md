@@ -100,25 +100,50 @@ claim a DMG exists before the CI artifact does.
 - **Native muse.ai page in-app** (owner decision 2026-12-22,
   supersedes the Android custom-chat preview; the macOS custom
   chat decision above is unchanged): the open account's real
-  muse.ai page fills the app. Layout per owner screenshot
+  muse.ai page fills the app. Layout per owner screenshots
   2026-12-22: dark top bar (hamburger, active account name, VPN
   status green at right), hamburger opens a sidebar account list
   for switching. No bottom navigation bar (owner correction
   2026-12-22). No recreated chat, no group chat, no group-chat
   button.
+- **Settings follow the Muse Deck concept** (owner decision
+  2026-12-22, screenshot): the sidebar carries, below the account
+  list, "Jalur internet" (VPN status, exit IP, selected profile
+  name, VPN switch, Impor file .conf, Kelola profil VPN, the
+  one-VPN/app-traffic-only note), then "Pengaturan": Privasi, Tes
+  kebocoran, Bahasa, Pembaruan, Diagnostik, Unduhan, Notifikasi,
+  Ulangi tour. Every menu item does real work; no fake buttons.
 - **Isolation:** AndroidX WebView `MULTI_PROFILE`, one profile per
   account, set before any load. Unsupported WebView = refuse to
   open accounts (fail-closed), never mix sessions.
-- **VPN follows the open account** (Android WebView proxying is
-  process-wide): only the open account's engine exists; its
-  wireproxy tunnel starts and exit IP is proven before the page
-  loads; switching stops the tunnel and destroys the engine
-  (profile persists, no re-login). Fail-closed as on macOS.
-- **wireproxy** ships as `jniLibs/arm64-v8a/libwireproxy.so`,
-  fetched in CI from the pinned official linux_arm64 release
-  (SHA-256 in `scripts/fetch-wireproxy.mjs`), never committed.
-  APK is arm64-only.
-- **One central settings panel** for all accounts, same as macOS.
+- **VPN is ONE system tunnel for the whole app** (owner decision
+  2026-12-22, supersedes the per-account wireproxy route; settings
+  are NOT per user): all accounts share the selected profile.
+  Engine is the official WireGuard embeddable tunnel library
+  (`com.wireguard.android:tunnel`, GoBackend behind `VpnService`,
+  the route the owner's Muse Deck proved on their phone). The
+  runtime config always injects `IncludedApplications=<own
+  package>` (`Wg.runtimeConf`); imported files cannot choose apps
+  (parser strips those keys), so only Z Deck traffic enters the
+  tunnel. Android allows one active VPN; ours replaces another
+  app's while on. Fail-closed: while VPN is on but exit IP is not
+  proven different from the direct IP, account pages stay blocked;
+  tunnel drop while connected blocks immediately. Never fall back
+  to the real IP silently.
+- **Why not wireproxy on Android:** the official linux_arm64
+  wireproxy binary is a non-PIE `ET_EXEC` executable and Android
+  refuses to exec it ("Mesin VPN berhenti langsung" on the owner's
+  phone, 2026-12-22). Do not reintroduce it as the Android engine.
+  The Android workflow still fetches/bundles it as
+  `libwireproxy.so` (unused, ~9 MB) because the workflow file
+  cannot be pushed through the GitHub connector (no `workflows`
+  permission); removing that step needs a browser edit of
+  `.github/workflows/build-android.yml`. APK is arm64-only.
+- **Profiles:** imported `.conf` files become named global VPN
+  profiles (name from the file name), stored sanitized in
+  app-private `vault/vpn-<id>.conf`; per-account configs from the
+  old build migrate to profiles on first run. Private keys never
+  reach UI/logs/git; engine errors are classified, never echoed.
 - **No user-agent spoofing** for Google sign-in; default UA only.
   Gmail sign-in in Android WebView is unproven until the owner
   tries it on their phone.

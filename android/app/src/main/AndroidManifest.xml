@@ -22,5 +22,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          WireGuard tunnel library service (official GoBackend).
+          Declared explicitly so the BIND_VPN_SERVICE permission and
+          intent-filter are visible and auditable here. Only this
+          app's traffic enters the tunnel: the runtime config always
+          carries IncludedApplications=<this package>.
+        -->
+        <service
+            android:name="com.wireguard.android.backend.GoBackend$VpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
