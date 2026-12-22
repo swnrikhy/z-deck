@@ -132,3 +132,4 @@ File `.conf` berisi **kunci privat** — perlakukan seperti password:
 - Mesin VPN-nya wireproxy (userspace WireGuard), versi + SHA-256 dipin
   di `scripts/fetch-wireproxy.mjs`, binary tidak masuk git.
 - Aturan arsitektur yang dikunci ada di `AGENTS.md`.
+
