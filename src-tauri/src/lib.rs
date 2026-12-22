@@ -1,13 +1,13 @@
 //! Z Deck — many Muse accounts in one window, VPN per account.
 //!
 //! Architecture in one paragraph: the shell webview renders the
-//! Indonesian UI (sidebar, Z Deck's own per-account chat, one central
-//! settings panel) and reports the content rect; each account gets
-//! one native child webview placed in that rect, created lazily on
-//! first open and never recreated for route changes. That webview is
-//! the hidden engine behind the custom chat (see `chat.rs`): it is
-//! only shown on demand for sign-in or as a native-page fallback,
-//! never as the default chat surface. There is no group chat. Each account has its own isolated browser profile
+//! Indonesian UI (sidebar account list, one central settings panel)
+//! and reports the content rect; each account gets one native child
+//! webview placed in that rect, created lazily on first open and
+//! never recreated for route changes. That webview shows the
+//! account's REAL muse.ai page as the default surface (owner
+//! correction 2026-12-22, same as Android): no recreated chat, no
+//! group chat, no bottom navigation. Each account has its own isolated browser profile
 //! (`profile_identifier` on macOS/Windows, `data_directory` on Linux),
 //! its own SOCKS5 forwarder (`forwarder.rs`), and — in WireGuard
 //! mode — its own wireproxy tunnel (`tunnel.rs`). The webview's
@@ -25,7 +25,6 @@
 //! Tauri IPC capability (capabilities/default.json is shell-only) and
 //! every command additionally rejects callers that are not the shell.
 
-mod chat;
 mod forwarder;
 mod nav;
 mod tunnel;
@@ -107,10 +106,6 @@ struct AppState {
     /// the content area: the native account view must hide, or it
     /// would paint over the panel.
     bounds_hidden: Mutex<bool>,
-    /// Account whose native page is explicitly shown (sign-in /
-    /// fallback). None = custom chat surface for everyone; the
-    /// account webviews stay hidden engines.
-    engine_visible: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -327,18 +322,8 @@ fn open_external(target: &str) {
 }
 
 /// Shared navigation decision for account views and auth popups.
-/// Returns true when the URL may load in-app. Chat-bridge signals
-/// from an account page are turned into `chat-event`s for the shell
-/// and denied (never loaded).
-fn nav_decision(app: &AppHandle, account_id: Option<&str>, url: &Url) -> bool {
-    if chat::is_signal(url) {
-        if let Some(id) = account_id {
-            if let Some(event) = chat::parse_signal(url, id) {
-                let _ = app.emit("chat-event", event);
-            }
-        }
-        return false;
-    }
+/// Returns true when the URL may load in-app.
+fn nav_decision(_app: &AppHandle, _account_id: Option<&str>, url: &Url) -> bool {
     if nav::is_signal(url) {
         if let Some(target) = nav::parse_signal(url) {
             open_external(&target);
@@ -610,17 +595,15 @@ fn monitor_loop(app: AppHandle) {
 
 // ----------------------------------------------------------------- webviews
 
-/// Show the native page only for the active, awake, route-proven
-/// account the user explicitly asked to see (sign-in / fallback);
-/// hide everything else. The default surface is the shell's custom
-/// chat. Connecting/blocked accounts stay hidden (fail-closed: the
-/// page neither shows nor loads on the wrong route).
+/// Show the REAL muse.ai page of the active, awake, route-proven
+/// account; hide everything else. Connecting/blocked accounts stay
+/// hidden (fail-closed: the page neither shows nor loads on the
+/// wrong route).
 fn refresh_visibility(app: &AppHandle) {
     let state = app.state::<AppState>();
     let persist = state.persist.lock().unwrap().clone();
     let bounds = *state.bounds.lock().unwrap();
     let hidden = *state.bounds_hidden.lock().unwrap();
-    let engine_visible = state.engine_visible.lock().unwrap().clone();
     let decisions: Vec<(String, bool)> = {
         let runtimes = state.runtimes.lock().unwrap();
         persist
@@ -634,7 +617,6 @@ fn refresh_visibility(app: &AppHandle) {
                 let show = !hidden
                     && !account.sleeping
                     && viewable
-                    && engine_visible.as_deref() == Some(account.id.as_str())
                     && persist.active_id.as_deref() == Some(account.id.as_str());
                 (account_label(&account.id), show)
             })
@@ -719,7 +701,7 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
         let app_close = app_popup.clone();
         let auth_label_close = auth_label.clone();
         let account_label_reload = account_label(&popup_account.id);
-        let popup_chat_id = popup_account.id.clone();
+        let popup_account_id = popup_account.id.clone();
         let mut window_builder = tauri::WebviewWindowBuilder::new(
             &app_popup,
             &auth_label,
@@ -748,7 +730,7 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
                 visited_nav.store(true, Ordering::SeqCst);
                 return true;
             }
-            nav_decision(&app_close, Some(&popup_chat_id), url)
+            nav_decision(&app_close, Some(&popup_account_id), url)
         });
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -859,12 +841,8 @@ fn add_account(
     };
     ensure_runtime(&app, &account)?;
     ensure_webview(&app, &account)?;
-    // A brand-new account must sign in on the native page first;
-    // afterwards the custom chat is the default surface.
-    {
-        let state = app.state::<AppState>();
-        *state.engine_visible.lock().unwrap() = Some(account.id.clone());
-    }
+    // The new account's real muse.ai page is the surface; sign-in
+    // happens right there.
     refresh_visibility(&app);
     emit_state(&app);
     Ok(snapshot(&app))
@@ -927,13 +905,6 @@ async fn remove_account(
     if let Some(webview) = app.get_webview(&account_label(&id)) {
         let _ = webview.close();
     }
-    {
-        let state = app.state::<AppState>();
-        let mut visible = state.engine_visible.lock().unwrap();
-        if visible.as_deref() == Some(id.as_str()) {
-            *visible = None;
-        }
-    }
     // Delete the stored WireGuard config (private key) and, on Linux,
     // the profile directory; on macOS/Windows ask the OS webview
     // store to drop the isolated profile.
@@ -975,12 +946,7 @@ fn switch_account(
     }
     ensure_runtime(&app, &account)?;
     ensure_webview(&app, &account)?;
-    // Switching accounts always lands on that account's custom chat;
-    // the native page only appears when explicitly requested.
-    {
-        let state = app.state::<AppState>();
-        *state.engine_visible.lock().unwrap() = None;
-    }
+    // Switching accounts lands on that account's real muse.ai page.
     refresh_visibility(&app);
     emit_state(&app);
     Ok(snapshot(&app))
@@ -1336,102 +1302,13 @@ async fn test_ip(
     })
 }
 
-// ------------------------------------------------------------- custom chat
-
-/// The account must be awake and on a proven route before its hidden
-/// engine page may be driven; otherwise chat would leak onto the
-/// wrong route exactly like showing the page would.
-fn ensure_chat_ready(app: &AppHandle, id: &str) -> Result<Account, String> {
-    let account = get_account(app, id)?;
-    if account.sleeping {
-        return Err("Akun sedang tidur. Bangunkan dulu di Pengaturan.".to_string());
-    }
-    ensure_runtime(app, &account)?;
-    let viewable = {
-        let state = app.state::<AppState>();
-        let runtimes = state.runtimes.lock().unwrap();
-        matches!(
-            runtimes.get(id).map(|r| &r.status),
-            Some(Status::Direct) | Some(Status::Connected)
-        )
-    };
-    if !viewable {
-        return Err(
-            "Rute akun ini belum terbukti aman (VPN belum terhubung), jadi chat ditahan."
-                .to_string(),
-        );
-    }
-    ensure_webview(app, &account)?;
-    Ok(account)
-}
-
+/// Pembaruan: open the GitHub releases page in the system browser
+/// (owner downloads the DMG for their Mac from there).
 #[tauri::command]
-fn send_chat_message(
-    app: AppHandle,
-    webview: tauri::Webview,
-    id: String,
-    message: String,
-) -> Result<(), String> {
+fn open_updates(webview: tauri::Webview) -> Result<(), String> {
     ensure_shell(&webview)?;
-    let message = message.trim().to_string();
-    if message.is_empty() {
-        return Err("Pesan kosong.".to_string());
-    }
-    if message.chars().count() > 20000 {
-        return Err("Pesan terlalu panjang.".to_string());
-    }
-    ensure_chat_ready(&app, &id)?;
-    let engine = app
-        .get_webview(&account_label(&id))
-        .ok_or_else(|| "Mesin chat akun belum siap. Coba lagi sebentar.".to_string())?;
-    engine
-        .eval(chat::send_script(&message))
-        .map_err(|e| format!("Tidak bisa mengirim ke akun ini: {e}"))
-}
-
-#[tauri::command]
-fn sync_chat_history(
-    app: AppHandle,
-    webview: tauri::Webview,
-    id: String,
-) -> Result<(), String> {
-    ensure_shell(&webview)?;
-    ensure_chat_ready(&app, &id)?;
-    let engine = app
-        .get_webview(&account_label(&id))
-        .ok_or_else(|| "Mesin chat akun belum siap. Coba lagi sebentar.".to_string())?;
-    engine
-        .eval(chat::history_script())
-        .map_err(|e| format!("Tidak bisa membaca riwayat akun ini: {e}"))
-}
-
-/// Show/hide the native muse.ai page for one account (sign-in and
-/// fallback for page-only features). Hiding returns to custom chat.
-#[tauri::command]
-fn set_engine_visible(
-    app: AppHandle,
-    webview: tauri::Webview,
-    id: String,
-    visible: bool,
-) -> Result<StateView, String> {
-    ensure_shell(&webview)?;
-    let account = get_account(&app, &id)?;
-    if visible {
-        ensure_runtime(&app, &account)?;
-        ensure_webview(&app, &account)?;
-    }
-    {
-        let state = app.state::<AppState>();
-        *state.engine_visible.lock().unwrap() =
-            if visible { Some(id.clone()) } else { None };
-    }
-    refresh_visibility(&app);
-    if visible && !account.sleeping {
-        if let Some(engine) = app.get_webview(&account_label(&id)) {
-            let _ = engine.set_focus();
-        }
-    }
-    Ok(snapshot(&app))
+    open_external("https://github.com/swnrikhy/z-deck/releases");
+    Ok(())
 }
 
 // -------------------------------------------------------------------- setup
@@ -1458,7 +1335,6 @@ pub fn run() {
                     height: 800.0 - TOPBAR_H,
                 }),
                 bounds_hidden: Mutex::new(false),
-                engine_visible: Mutex::new(None),
             });
 
             let window = WindowBuilder::new(app, "main")
@@ -1525,9 +1401,7 @@ pub fn run() {
             set_route_wireguard,
             import_wireguard,
             test_ip,
-            send_chat_message,
-            sync_chat_history,
-            set_engine_visible,
+            open_updates,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Z Deck")

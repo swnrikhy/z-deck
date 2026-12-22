@@ -1,13 +1,13 @@
 // Z Deck shell UI (vanilla JS, no build step).
 //
-// The chat surface is Z Deck's own: sidebar account list, per-account
-// message bubbles and composer rendered here. There is no group chat.
-// Each account's muse.ai page still exists as a hidden native
-// webview (own isolated profile, own VPN forwarder) acting as the
-// engine; Rust drives it via eval and it reports back as `chat-event`s
-// (see src-tauri/src/chat.rs). The native page is only shown on demand
-// for sign-in / page-only features. Settings are ONE central panel
-// holding every account, not a panel per account.
+// The open account's REAL muse.ai page fills the content area
+// (owner correction 2026-12-22, same as Android): no recreated
+// chat, no group chat, no bottom navigation. Sidebar switches
+// accounts without re-login; each account keeps its isolated
+// profile and its own VPN route on macOS. Settings follow the
+// Muse Deck concept where it makes sense on Mac (Jalur internet,
+// Tes kebocoran, Privasi, Diagnostik, Pembaruan, Ulangi tour),
+// with one central panel holding every account.
 "use strict";
 
 const invoke = window.__TAURI__.core.invoke;
@@ -23,26 +23,15 @@ const STATUS_TEXT = {
 
 let state = { accounts: [], activeId: null };
 let settingsOpen = false;
-let engineVisibleId = null; // native page shown for this account
+let settingsSection = null;
 let prevStatus = new Map();
 let toastTimer = null;
 const deleteArmed = new Set();
-
-// Per-account custom-chat state (shell-side only; the real
-// conversation lives in the account's own Muse session).
-const chats = new Map(); // id -> [{role, text, pending?}]
-const chatStatus = new Map(); // id -> status line under composer
-const sending = new Set(); // ids waiting for a reply
-const chunkBuffers = new Map(); // `${id}:${kind}` -> {parts:[], total}
 
 const $ = (id) => document.getElementById(id);
 
 function activeAccount() {
   return state.accounts.find((a) => a.id === state.activeId) || null;
-}
-
-function accountById(id) {
-  return state.accounts.find((a) => a.id === id) || null;
 }
 
 function routeBadge(account) {
@@ -75,8 +64,6 @@ async function call(command, args) {
   }
 }
 
-// ------------------------------------------------------------- bounds sync
-
 function reportBounds() {
   if (settingsOpen) {
     invoke("set_bounds", { x: 0, y: 0, width: 0, height: 0 }).catch(() => {});
@@ -89,220 +76,6 @@ function reportBounds() {
     width: rect.width,
     height: rect.height,
   }).catch(() => {});
-}
-
-// ------------------------------------------------------------------- chat
-
-function messagesOf(id) {
-  if (!chats.has(id)) chats.set(id, []);
-  return chats.get(id);
-}
-
-function renderChat() {
-  const active = activeAccount();
-  const box = $("messages");
-  box.textContent = "";
-  const notice = $("chat-notice");
-  notice.hidden = true;
-  notice.textContent = "";
-
-  if (active) {
-    const msgs = messagesOf(active.id);
-    if (!msgs.length) {
-      const empty = document.createElement("div");
-      empty.className = "chat-empty";
-      empty.textContent = viewable(active)
-        ? `Chat ${active.name} tampil di sini, tampilan Z Deck sendiri. ` +
-          "Tulis pesan di bawah buat mulai. Kalau akun ini belum login, " +
-          "buka Halaman Muse asli dulu buat masuk."
-        : "Akun ini belum siap chat.";
-      box.appendChild(empty);
-    }
-    for (const msg of msgs) {
-      const row = document.createElement("div");
-      row.className = `msg-row ${msg.role}`;
-      const bubble = document.createElement("div");
-      bubble.className = "msg-bubble" + (msg.pending ? " pending" : "");
-      bubble.textContent = msg.text || "…";
-      row.appendChild(bubble);
-      box.appendChild(row);
-    }
-    box.scrollTop = box.scrollHeight;
-  }
-
-  const canChat = viewable(active) && engineVisibleId !== (active && active.id);
-  $("composer-input").disabled = !canChat;
-  $("composer-send").disabled = !canChat || sending.has(active && active.id);
-  $("composer-input").placeholder = active
-    ? `Tulis pesan buat ${active.name}… (Enter kirim, Shift+Enter baris baru)`
-    : "Tambah akun dulu…";
-  $("chat-status").textContent = active ? (chatStatus.get(active.id) || "") : "";
-}
-
-function setChatStatus(id, text) {
-  chatStatus.set(id, text);
-  if (state.activeId === id) $("chat-status").textContent = text;
-}
-
-function showChatNotice(id, text, withEngineButton) {
-  if (state.activeId !== id) return;
-  const notice = $("chat-notice");
-  notice.textContent = "";
-  const span = document.createElement("span");
-  span.textContent = text;
-  notice.appendChild(span);
-  if (withEngineButton) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "primary";
-    btn.textContent = "Buka halaman Muse asli";
-    btn.addEventListener("click", () => setEngineVisible(id, true));
-    notice.appendChild(btn);
-  }
-  notice.hidden = false;
-}
-
-async function syncHistory(id) {
-  const account = accountById(id);
-  if (!viewable(account) || sending.has(id)) return;
-  try {
-    await invoke("sync_chat_history", { id });
-  } catch (_) {
-    // Engine not ready yet; the empty-state text already explains
-    // the sign-in fallback. No toast spam on every account switch.
-  }
-}
-
-async function sendMessage() {
-  const active = activeAccount();
-  const input = $("composer-input");
-  const text = input.value.trim();
-  if (!active || !text || sending.has(active.id)) return;
-  const id = active.id;
-  messagesOf(id).push({ role: "user", text });
-  messagesOf(id).push({ role: "assistant", text: "", pending: true });
-  sending.add(id);
-  input.value = "";
-  setChatStatus(id, "Mengirim…");
-  renderChat();
-  try {
-    await invoke("send_chat_message", { id, message: text });
-  } catch (error) {
-    sending.delete(id);
-    const msgs = messagesOf(id);
-    if (msgs.length && msgs[msgs.length - 1].pending) msgs.pop();
-    setChatStatus(id, "");
-    toast(String(error));
-    renderChat();
-  }
-}
-
-// Chunked chat-event payloads (partial / reply / history) arrive as
-// seq/total pieces; assemble before applying.
-function assemble(event) {
-  const key = `${event.accountId}:${event.kind}`;
-  if (!event.total || event.total <= 1) return event.text;
-  let buf = chunkBuffers.get(key);
-  if (!buf || buf.total !== event.total) {
-    buf = { parts: new Array(event.total).fill(null), total: event.total };
-    chunkBuffers.set(key, buf);
-  }
-  buf.parts[event.seq] = event.text;
-  if (buf.parts.some((p) => p === null)) return null;
-  chunkBuffers.delete(key);
-  return buf.parts.join("");
-}
-
-function pendingBubble(id) {
-  const msgs = messagesOf(id);
-  const last = msgs[msgs.length - 1];
-  return last && last.pending ? last : null;
-}
-
-function onChatEvent(event) {
-  const id = event.accountId;
-  const account = accountById(id);
-  if (!account) return;
-
-  if (event.kind === "sent") {
-    setChatStatus(id, `Terkirim ke ${account.name}, menunggu balasan…`);
-    return;
-  }
-  if (event.kind === "partial" || event.kind === "reply") {
-    const text = assemble(event);
-    if (text === null) return;
-    let bubble = pendingBubble(id);
-    if (!bubble) {
-      bubble = { role: "assistant", text: "", pending: true };
-      messagesOf(id).push(bubble);
-    }
-    bubble.text = text;
-    if (event.kind === "reply") {
-      bubble.pending = false;
-      sending.delete(id);
-      setChatStatus(id, "");
-    }
-    if (state.activeId === id) renderChat();
-    return;
-  }
-  if (event.kind === "history") {
-    const text = assemble(event);
-    if (text === null || sending.has(id)) return;
-    try {
-      const msgs = JSON.parse(text)
-        .filter((m) => m && typeof m.text === "string" && m.text.trim())
-        .map((m) => ({
-          role: m.role === "user" ? "user" : "assistant",
-          text: m.text,
-        }));
-      if (msgs.length) {
-        chats.set(id, msgs);
-        setChatStatus(id, "");
-        if (state.activeId === id) renderChat();
-      }
-    } catch (_) { /* malformed history: keep local view */ }
-    return;
-  }
-  if (event.kind === "error" || event.kind === "timeout") {
-    const wasSending = sending.has(id);
-    sending.delete(id);
-    const bubble = pendingBubble(id);
-    if (bubble && !bubble.text) {
-      messagesOf(id).pop();
-    } else if (bubble) {
-      bubble.pending = false;
-    }
-    if (event.detail === "chat-input-not-found") {
-      setChatStatus(id, "");
-      showChatNotice(
-        id,
-        `Kotak chat ${account.name} tidak ketemu — kemungkinan belum login ` +
-          "atau belum membuka chat. Login dulu di halaman aslinya, lalu balik ke sini.",
-        true,
-      );
-    } else if (event.detail === "history-empty") {
-      // Nothing readable yet (fresh login page / empty chat): keep
-      // the local view, no scary error.
-      if (!wasSending) setChatStatus(id, "");
-    } else if (event.kind === "timeout") {
-      setChatStatus(id, "Balasan belum terbaca dalam 5 menit. " +
-        "Cek halaman Muse asli — mungkin balasannya ada di sana.");
-    } else if (wasSending) {
-      setChatStatus(id, "Gagal membaca balasan dari halaman akun. " +
-        "Cek halaman Muse asli.");
-    }
-    if (state.activeId === id) renderChat();
-  }
-}
-
-// ------------------------------------------------------------ engine page
-
-async function setEngineVisible(id, visible) {
-  state = await call("set_engine_visible", { id, visible });
-  engineVisibleId = visible ? id : null;
-  render();
-  reportBounds();
-  if (!visible) syncHistory(id);
 }
 
 // ------------------------------------------------------------------ render
@@ -349,11 +122,9 @@ function render() {
     item.append(avatar, meta);
     item.addEventListener("click", async () => {
       if (account.id !== state.activeId) {
-        engineVisibleId = null; // switching lands on custom chat
         state = await call("switch_account", { id: account.id });
         render();
         reportBounds();
-        syncHistory(account.id);
       }
     });
     list.appendChild(item);
@@ -373,16 +144,41 @@ function render() {
     badge.hidden = true;
     $("active-status").textContent = "";
   }
-  const engineShown = active && engineVisibleId === active.id;
-  $("engine-bar").hidden = !engineShown;
-  $("toggle-engine").disabled = !active || active.sleeping;
-  $("toggle-engine").textContent = engineShown
-    ? "Chat Z Deck"
-    : "Halaman Muse asli";
   $("reload").disabled = !active || active.sleeping;
+  $("leak-test").disabled = !active || active.sleeping;
+
+  // Jalur internet (akun aktif; di Mac VPN tetap per akun).
+  const routeStatus = $("route-status");
+  const routeDetail = $("route-detail");
+  if (!active) {
+    routeStatus.textContent = "Belum ada akun";
+    routeStatus.className = "route-status";
+    routeDetail.textContent = "Tambah akun dulu, lalu atur VPN-nya di Pengaturan.";
+  } else if (active.status === "connected") {
+    routeStatus.textContent = "● VPN terhubung";
+    routeStatus.className = "route-status ok";
+    routeDetail.textContent =
+      `${active.name} · ${active.routeLabel || "WireGuard"}` +
+      (active.exitIp ? ` · IP: ${active.exitIp}` : "");
+  } else if (active.status === "direct") {
+    routeStatus.textContent = "● Langsung";
+    routeStatus.className = "route-status ok";
+    routeDetail.textContent = `${active.name} tanpa VPN, IP asli. VPN per akun bisa dinyalakan di Pengaturan.`;
+  } else if (active.status === "connecting") {
+    routeStatus.textContent = "● VPN menyambung…";
+    routeStatus.className = "route-status warn";
+    routeDetail.textContent = `${active.name} ditahan sampai IP keluar terbukti, supaya IP asli tidak bocor.`;
+  } else if (active.sleeping) {
+    routeStatus.textContent = "● Tidur";
+    routeStatus.className = "route-status warn";
+    routeDetail.textContent = `${active.name} sedang tidur, tunnel-nya mati.`;
+  } else {
+    routeStatus.textContent = "● Terblokir";
+    routeStatus.className = "route-status bad";
+    routeDetail.textContent = active.error || `${active.name} ditahan, VPN belum terbukti jalan.`;
+  }
 
   renderPlaceholder(active);
-  renderChat();
   if (settingsOpen) updateSettingsStatus();
 }
 
@@ -409,25 +205,24 @@ function renderPlaceholder(active) {
   let show = true;
   if (!active) {
     add("h2", "Selamat datang di Z Deck");
-    add("p", "Tambah akun pertama kamu, login Gmail di halaman Muse-nya, " +
-      "lalu ngobrolnya dari chat Z Deck di sini. Akun berikutnya tinggal " +
-      "klik di sidebar — tidak perlu login ulang, dan tiap akun bisa " +
-      "punya VPN negaranya sendiri.");
+    add("p", "Tambah akun pertama kamu, login Gmail di halaman Muse aslinya " +
+      "yang tampil di sini. Akun berikutnya tinggal klik di sidebar — " +
+      "tidak perlu login ulang, dan tiap akun bisa punya VPN negaranya sendiri.");
     addButton("+ Tambah akun", () => $("add-account").click(), true);
   } else if (active.sleeping) {
     add("h2", `${active.name} sedang tidur`);
-    add("p", "Mesin chat dan tunnel-nya dimatikan buat hemat memori. Login-nya tetap tersimpan.");
+    add("p", "Halaman dan tunnel-nya dimatikan buat hemat memori. Login-nya tetap tersimpan.");
     addButton("Bangunkan", async () => {
       state = await call("set_sleeping", { id: active.id, sleeping: false });
-      render(); reportBounds(); syncHistory(active.id);
+      render(); reportBounds();
     }, true);
   } else if (active.status === "connecting") {
     add("h2", "Menghubungkan VPN…");
     add("p", `Tunnel WireGuard untuk ${active.name} sedang disambungkan dan IP keluarnya dibuktikan. ` +
-      "Selama belum terbukti, chat akun ini ditahan supaya IP asli tidak bocor.");
+      "Selama belum terbukti, halaman akun ini ditahan supaya IP asli tidak bocor.");
   } else if (active.status === "blocked") {
     add("h2", "Akun terblokir demi keamanan");
-    add("p", active.error || "Tunnel VPN belum terbukti jalan, jadi chat akun ini ditahan.", "error");
+    add("p", active.error || "Tunnel VPN belum terbukti jalan, jadi halaman akun ini ditahan.", "error");
     add("p", "Akun lain tidak ikut terpengaruh. Coba sambung ulang, atau ganti rute akun ini jadi Langsung di Pengaturan.");
     addButton("Tes IP / sambung ulang", async (event) => {
       event.target.disabled = true;
@@ -441,10 +236,9 @@ function renderPlaceholder(active) {
       render(); reportBounds();
     }, true);
   } else {
-    show = false; // custom chat (or native page) is the surface
+    show = false; // halaman Muse asli akun aktif yang tampil
   }
   box.hidden = !show;
-  $("chat").hidden = show;
 }
 
 // ------------------------------------------- one central settings panel
@@ -464,8 +258,45 @@ function statusLine(account) {
       + (account.error ? ` — ${account.error}` : "");
 }
 
-// Build the single panel: one card per account, all in here.
+function renderSettingsInfo() {
+  const wrap = $("settings-info");
+  wrap.textContent = "";
+  if (settingsSection === "privacy") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, "Privasi"));
+    box.appendChild(el("p", "hint",
+      "Login tiap akun kepisah total (profil browser sendiri-sendiri), " +
+      "VPN tiap akun juga sendiri-sendiri di Mac. File .conf berisi kunci " +
+      "privat, disimpan izin 0600 di Mac ini saja dan tidak pernah " +
+      "ditampilkan lagi. Pixel pelacak ditolak diam-diam, tidak membuka " +
+      "tab browser. Akun yang VPN-nya belum terbukti ditahan, tidak " +
+      "dibuka lewat IP asli."));
+    wrap.appendChild(box);
+  } else if (settingsSection === "diagnostics") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, "Diagnostik"));
+    if (!state.accounts.length) {
+      box.appendChild(el("p", "hint", "Belum ada akun."));
+    }
+    for (const account of state.accounts) {
+      box.appendChild(el("p", "hint",
+        `${account.name}: ${statusLine(account)} Rute: ${routeBadge(account)}.`));
+    }
+    wrap.appendChild(box);
+  } else if (settingsSection === "tour") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, "Tour singkat"));
+    box.appendChild(el("p", "hint",
+      "1) Tambah akun di sidebar. 2) Login Gmail di halaman Muse asli " +
+      "yang tampil. 3) Ganti akun tinggal klik namanya di sidebar, " +
+      "tidak login ulang. 4) VPN per akun diatur di panel ini: impor " +
+      "file .conf, lalu Tes kebocoran buat membuktikan IP keluarnya."));
+    wrap.appendChild(box);
+  }
+}
+
 function renderSettings() {
+  renderSettingsInfo();
   const wrap = $("settings-accounts");
   wrap.textContent = "";
   if (!state.accounts.length) {
@@ -479,15 +310,13 @@ function renderSettings() {
   }
 }
 
-// Refresh only status lines so typed names / pasted .conf survive
-// background state changes while the panel is open.
 function updateSettingsStatus() {
   for (const account of state.accounts) {
     const line = document.querySelector(`[data-status-for="${account.id}"]`);
     if (line) line.textContent = statusLine(account);
   }
+  if (settingsSection === "diagnostics") renderSettingsInfo();
 }
-
 function settingsCard(account) {
   const card = el("div", "account-settings");
   card.dataset.accountId = account.id;
@@ -527,7 +356,7 @@ function settingsCard(account) {
 
   // Route
   const routeField = el("fieldset", "field");
-  routeField.appendChild(el("legend", null, "Rute akun ini"));
+  routeField.appendChild(el("legend", null, "Jalur internet — rute akun ini"));
   for (const [value, label, desc] of [
     ["direct", "Langsung", "tanpa VPN, IP asli kamu."],
     ["wireguard", "WireGuard", "lewat tunnel VPN khusus akun ini saja."],
@@ -673,8 +502,6 @@ function settingsCard(account) {
       return;
     }
     deleteArmed.delete(account.id);
-    chats.delete(account.id);
-    if (engineVisibleId === account.id) engineVisibleId = null;
     state = await call("remove_account", { id: account.id });
     render(); renderSettings(); reportBounds();
     toast("Akun dihapus.");
@@ -686,8 +513,10 @@ function settingsCard(account) {
   return card;
 }
 
-function setSettingsOpen(open) {
+
+function setSettingsOpen(open, section) {
   settingsOpen = open;
+  settingsSection = open ? (section || null) : null;
   $("settings").hidden = !open;
   deleteArmed.clear();
   if (open) renderSettings();
@@ -699,11 +528,9 @@ function setSettingsOpen(open) {
 async function addAccount() {
   const name = `Akun ${state.accounts.length + 1}`;
   state = await call("add_account", { name });
-  // Rust shows the native page for first sign-in; open the one
-  // settings panel first so name/VPN can be set, closing it reveals
-  // the sign-in page.
-  engineVisibleId = state.activeId;
   render();
+  // Panel pengaturan dulu buat nama/VPN; tutup panel, halaman Muse
+  // asli akun baru tampil buat login.
   setSettingsOpen(true);
   const firstInput = document.querySelector(
     `#settings-accounts [data-account-id="${state.activeId}"] input[type="text"]`);
@@ -714,31 +541,31 @@ $("add-account").addEventListener("click", addAccount);
 $("settings-add-account").addEventListener("click", addAccount);
 $("open-settings").addEventListener("click", () => setSettingsOpen(true));
 $("close-settings").addEventListener("click", () => setSettingsOpen(false));
-
-$("toggle-engine").addEventListener("click", async () => {
+$("menu-privacy").addEventListener("click", () => setSettingsOpen(true, "privacy"));
+$("menu-diagnostics").addEventListener("click", () => setSettingsOpen(true, "diagnostics"));
+$("menu-tour").addEventListener("click", () => setSettingsOpen(true, "tour"));
+$("menu-updates").addEventListener("click", async () => {
+  await call("open_updates");
+  toast("Halaman rilis Z Deck dibuka di browser. Unduh DMG x64 buat Mac Intel.");
+});
+$("leak-test").addEventListener("click", async (event) => {
   const active = activeAccount();
   if (!active) return;
-  await setEngineVisible(active.id, engineVisibleId !== active.id);
+  event.target.disabled = true;
+  try {
+    const result = await call("test_ip", { id: active.id });
+    toast(result.ok
+      ? `Tes kebocoran aman. IP langsung: ${result.directIp || "?"} · IP keluar ${active.name}: ${result.exitIp}.`
+      : "Tes kebocoran: belum terbukti lewat VPN, akun ditahan.");
+    state = await invoke("get_state");
+  } catch (_) { /* toast already shown */ }
+  render(); reportBounds();
 });
-$("back-to-chat").addEventListener("click", async () => {
-  const active = activeAccount();
-  if (active) await setEngineVisible(active.id, false);
-});
-
 $("reload").addEventListener("click", async () => {
   const active = activeAccount();
   if (active) {
     await call("reload_account", { id: active.id });
-    toast("Mesin akun dimuat ulang.");
-    setTimeout(() => syncHistory(active.id), 2500);
-  }
-});
-
-$("composer-send").addEventListener("click", sendMessage);
-$("composer-input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
-    event.preventDefault();
-    sendMessage();
+    toast("Halaman akun dimuat ulang.");
   }
 });
 
@@ -750,12 +577,10 @@ listen("state-changed", (event) => {
   render();
   reportBounds();
 });
-listen("chat-event", (event) => onChatEvent(event.payload));
 listen("refit-bounds", reportBounds);
 
 (async () => {
   state = await invoke("get_state");
   render();
   reportBounds();
-  if (state.activeId) syncHistory(state.activeId);
 })();

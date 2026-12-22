@@ -5,33 +5,15 @@ sidebar buat ganti akun — tidak perlu login ulang, sesi tiap akun kepisah
 total, dan **VPN-nya per akun**: akun A bisa keluar lewat Belanda, akun B
 langsung tanpa VPN, akun C lewat Amerika. Mereka tidak saling mengganggu.
 
-Chat-nya **tampilan buatan Z Deck sendiri** di dalam aplikasi, per akun —
-bukan halaman muse.ai yang dimuat apa adanya. Tidak ada fitur chat grup
-di aplikasi ini. Sengaja.
+Yang tampil di dalam aplikasi adalah **halaman Muse asli** akun yang
+dibuka — bukan chat buatan ulang. Tidak ada fitur chat grup dan tidak
+ada navigasi bawah. Sengaja.
 
-Pengaturannya **satu panel terpusat**: semua akun diatur di panel
-Pengaturan yang sama, tidak pisah-pisah per akun.
-
-## Cara kerja chat-nya (jujur-jujuran)
-
-Akun Muse konsumen tidak punya API chat publik yang bisa dipanggil
-aplikasi ini. Jadi di belakang layar tiap akun tetap punya halaman
-muse.ai-nya sendiri (profil login kepisah, VPN per akun) sebagai
-"mesin" tersembunyi: Z Deck mengetikkan pesanmu ke kotak chat akun itu
-dan membaca balasannya, lalu menampilkannya di tampilan chat Z Deck.
-
-Batasnya:
-
-- Akun harus sudah login dan sedang membuka chat yang dimaksud.
-  Login-nya lewat tombol **Halaman Muse asli** (halaman aslinya cuma
-  muncul buat login / fitur halaman, ada banner buat balik ke chat).
-- Fitur halaman seperti lampiran file, artifact, kartu persetujuan,
-  dan widget tidak dibuat ulang di chat Z Deck — pakai halaman asli
-  buat itu.
-- Balasan dibaca dari tampilan halaman Muse; kalau Muse mengubah
-  tampilannya, chat bisa gagal membaca dan Z Deck akan bilang gagal
-  (tidak mengarang balasan). Riwayat yang tampil adalah yang terbaca
-  dari chat yang sedang terbuka di akun itu.
+Pengaturannya **satu panel terpusat** dengan konsep Muse Deck: di
+sidebar ada **Jalur internet** akun aktif (status VPN, IP keluar, impor
+file .conf, Tes kebocoran) dan menu **Privasi, Diagnostik, Pembaruan,
+Ulangi tour**. Bedanya dari Android: di Mac **VPN tetap per akun**,
+jadi Jalur internet itu milik akun yang sedang dibuka.
 
 ## Cara build (di GitHub Actions, tanpa npm di komputermu)
 
@@ -65,15 +47,15 @@ komputermu.
 1. Klik **+ Tambah akun**. Panel Pengaturan (satu panel buat semua akun)
    kebuka; ganti namanya biar gampang dikenali (mis. "Akun utama",
    "Akun Belanda"), atur VPN-nya kalau mau, lalu **Tutup**.
-2. Halaman Muse asli akun itu muncul buat login. Login seperti biasa —
+2. Halaman Muse asli akun itu tampil buat login. Login seperti biasa —
    pakai tombol login Gmail/Facebook/Apple/Microsoft. Jendela login
    (popup) tetap di dalam aplikasi, dengan profil dan rute akun yang
-   sama. Sesudah login, klik **Balik ke chat Z Deck**.
+   sama. Sesudah login, halaman Muse aslinya langsung yang dipakai.
 3. Ulangi buat akun berikutnya. Tiap akun punya profil browser sendiri,
    jadi cookie/sesi tidak akan nyampur antar akun.
-4. Ganti akun = klik namanya di sidebar, chat akun itu yang tampil.
-   **Reload** buat muat ulang mesin akun, **Tidurkan/Bangunkan** ada di
-   panel Pengaturan.
+4. Ganti akun = klik namanya di sidebar, halaman Muse asli akun itu
+   yang tampil. **Muat ulang** buat muat ulang halaman akun,
+   **Tidurkan/Bangunkan** ada di panel Pengaturan.
 
 Link ke situs lain yang kamu klik di dalam Muse akan kebuka di browser
 sistem, bukan menggantikan halaman akun. Tab pixel/tracking
@@ -154,8 +136,8 @@ File `.conf` berisi **kunci privat** — perlakukan seperti password:
 ## Buat yang mau ngoprek
 
 - Frontend vanilla HTML/CSS/JS di `src/` (tanpa build step).
-- Rust di `src-tauri/src/`: `lib.rs` (akun/webview/rute), `chat.rs`
-  (jembatan chat custom per akun), `forwarder.rs` (SOCKS5 per akun),
+- Rust di `src-tauri/src/`: `lib.rs` (akun/webview/rute),
+  `forwarder.rs` (SOCKS5 per akun),
   `wg.rs` (parser `.conf` whitelist ketat), `tunnel.rs` (wireproxy
   sidecar + probe IP), `nav.rs` (kebijakan navigasi/pixel).
 - Mesin VPN-nya wireproxy (userspace WireGuard), versi + SHA-256 dipin

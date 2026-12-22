@@ -8,8 +8,8 @@
 </head>
 <body>
   <div id="app">
-    <!-- Sidebar akun: klik akun, chat akun itu yang tampil.
-         Tidak ada tombol grup chat. -->
+    <!-- Sidebar akun: klik akun, halaman Muse asli akun itu yang
+         tampil. Tidak ada tombol grup chat. -->
     <aside id="sidebar">
       <div class="brand">
         <div class="brand-mark">Z</div>
@@ -20,12 +20,24 @@
       </div>
       <div id="account-list" role="listbox" aria-label="Daftar akun"></div>
       <button id="add-account" class="add-button" type="button">+ Tambah akun</button>
-      <div class="sidebar-note">
-        Chat-nya tampilan Z Deck sendiri, per akun. Login tiap akun
-        kepisah total, VPN juga per akun.
+
+      <!-- Konsep pengaturan Muse Deck, disesuaikan Mac: VPN tetap
+           per akun, jadi Jalur internet di sini milik akun aktif. -->
+      <div class="sidebar-section">
+        <div class="sidebar-heading">Jalur internet</div>
+        <div id="route-status" class="route-status">Belum ada akun</div>
+        <div id="route-detail" class="sidebar-note"></div>
+        <button id="open-settings" class="menu-button" type="button">Impor file .conf / Kelola VPN</button>
+        <button id="leak-test" class="menu-button" type="button">Tes kebocoran</button>
       </div>
-      <!-- Satu-satunya pintu pengaturan: satu panel terpusat. -->
-      <button id="open-settings" class="settings-button" type="button">Pengaturan</button>
+
+      <div class="sidebar-section">
+        <div class="sidebar-heading">Pengaturan</div>
+        <button id="menu-privacy" class="menu-button" type="button">Privasi</button>
+        <button id="menu-diagnostics" class="menu-button" type="button">Diagnostik</button>
+        <button id="menu-updates" class="menu-button" type="button">Pembaruan</button>
+        <button id="menu-tour" class="menu-button" type="button">Ulangi tour</button>
+      </div>
     </aside>
 
     <main id="main">
@@ -36,36 +48,15 @@
           <span id="active-status" class="status-text"></span>
         </div>
         <div class="topbar-actions">
-          <button id="toggle-engine" type="button"
-            title="Halaman muse.ai asli akun ini, buat login atau fitur halaman">
-            Halaman Muse asli
-          </button>
-          <button id="reload" type="button" title="Muat ulang mesin akun aktif">Reload</button>
+          <button id="reload" type="button" title="Muat ulang halaman akun aktif">Muat ulang</button>
         </div>
       </header>
 
-      <!-- Muncul hanya saat halaman asli ditampilkan (login/fallback).
-           Di luar rect konten, jadi tidak tertutup webview native. -->
-      <div id="engine-bar" hidden>
-        <span>Ini halaman Muse asli akun ini — buat login atau fitur
-          yang cuma ada di halaman. Chat sehari-hari pakai tampilan Z Deck.</span>
-        <button id="back-to-chat" type="button" class="primary">Balik ke chat Z Deck</button>
-      </div>
-
-      <!-- Area konten: chat buatan Z Deck. Webview native akun adalah
-           mesin tersembunyi di rect ini, hanya tampil saat halaman
-           asli diminta. -->
+      <!-- Area konten: halaman muse.ai asli akun aktif (webview
+           native) memenuhi rect ini. Placeholder hanya untuk akun
+           tidur / VPN menyambung / terblokir / belum ada akun.
+           Tidak ada navigasi bawah. -->
       <section id="content">
-        <div id="chat">
-          <div id="messages" aria-live="polite"></div>
-          <div id="chat-notice" hidden></div>
-          <div id="composer">
-            <textarea id="composer-input" rows="2"
-              placeholder="Tulis pesan buat akun ini… (Enter kirim, Shift+Enter baris baru)"></textarea>
-            <button id="composer-send" type="button" class="primary">Kirim</button>
-          </div>
-          <div id="chat-status" class="hint"></div>
-        </div>
         <div id="placeholder" hidden></div>
       </section>
     </main>
@@ -78,10 +69,12 @@
           <div>
             <h2>Pengaturan</h2>
             <p class="hint">Semua akun diatur di panel ini saja — nama,
-              rute VPN, status, tidur, hapus. Satu tempat, tidak pisah-pisah.</p>
+              jalur internet/VPN per akun, status, tidur, hapus. Satu
+              tempat, tidak pisah-pisah.</p>
           </div>
           <button id="close-settings" type="button">Tutup</button>
         </div>
+        <div id="settings-info"></div>
         <div id="settings-accounts"></div>
         <button id="settings-add-account" type="button" class="add-button">+ Tambah akun</button>
       </div>

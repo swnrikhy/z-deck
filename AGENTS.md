@@ -5,20 +5,22 @@ Muse accounts in one window. UI is Indonesian; code/comments/docs
 (except README) are English. There is deliberately **no group-chat
 feature** — do not add one, and no group-chat button in the sidebar.
 
-## Locked decisions (chat surface + settings)
+## Locked decisions (surface + settings)
 
-- **Custom chat is the default surface** (owner decision 2026-12-22,
-  supersedes showing the muse.ai page as-is): the shell renders
-  Z Deck's own per-account chat (sidebar account list, bubbles,
-  composer). Clicking an account shows only that account's chat.
-- **Mechanism, honestly:** no public Muse consumer chat API, so each
-  account's isolated muse.ai webview stays as the hidden engine.
-  `chat.rs` drives it with `eval` and reads replies/history from the
-  DOM via intercepted signal navigations (`/__z-deck-chat/`). A miss
-  is an error/timeout, never invented content. Rich page features
-  (attachments, artifacts, approvals, widgets) are NOT recreated;
-  the native page is shown only on demand (`set_engine_visible`) for
-  sign-in/fallback, with a banner back to custom chat.
+- **Native muse.ai page in-app** (owner correction 2026-12-22,
+  supersedes the custom-chat build; owner clarified they meant the
+  real Muse page inside the app, same as Android): the open
+  account's real muse.ai page fills the content area. Sidebar
+  switches accounts without re-login. No recreated chat, no group
+  chat, no group-chat button, no bottom navigation.
+- **Settings follow the Muse Deck concept where it makes sense on
+  Mac** (owner decision 2026-12-22): sidebar carries "Jalur
+  internet" for the active account (VPN status, exit IP, import
+  .conf / manage VPN, Tes kebocoran), then Pengaturan: Privasi,
+  Diagnostik, Pembaruan, Ulangi tour — every item does real work.
+  Unlike Android, **VPN stays per account on macOS** (per-account
+  wireproxy + forwarder works there), so Jalur internet is the
+  active account's route, not one global tunnel.
 - **One central settings panel** (owner decision 2026-12-22): all
   accounts are configured in a single panel (one card per account
   inside it), never separate per-account settings panels.
@@ -65,12 +67,8 @@ feature** — do not add one, and no group-chat button in the sidebar.
 - **Bounds:** account-view rect is clamped in Rust (`clamp_bounds`)
   clear of sidebar (240px) / topbar (52px); frontend reports 0x0
   while settings covers the content area. Keep CSS and Rust
-  constants in sync. The native view only paints when
-  `engine_visible` names the active account; otherwise the custom
-  chat owns the content area and engines stay hidden.
-- **Chat route safety:** `send_chat_message`/`sync_chat_history`
-  require an awake account on a proven route (Direct/Connected),
-  same fail-closed rule as showing the page.
+  constants in sync. The native view paints for the active,
+  awake, route-proven account.
 - **Tunnel death:** wireproxy process exit blocks that account
   immediately (monitor loop). `/readyz` pong staleness is not a
   death signal after connect (ICMP rate-limiting false alarms);
