@@ -1458,18 +1458,30 @@ class MainActivity : Activity() {
                           reader.onloadend = function () {
                             var s = String(reader.result || '');
                             var comma = s.indexOf(',');
-                            ZDeckDownload.saveBase64(
-                              ${JSONObject.quote(token)},
-                              ${JSONObject.quote(fileName)},
-                              b.type || ${JSONObject.quote(mimeType ?: "application/octet-stream")},
-                              comma >= 0 ? s.slice(comma + 1) : '');
+                            var data = comma >= 0 ? s.slice(comma + 1) : '';
+                            var mime = b.type ||
+                              ${JSONObject.quote(mimeType ?: "application/octet-stream")};
+                            var size = 524288;
+                            if (!data) {
+                              ZDeckDownload.chunk(
+                                ${JSONObject.quote(token)},
+                                ${JSONObject.quote(fileName)}, mime, '', true);
+                              return;
+                            }
+                            for (var i = 0; i < data.length; i += size) {
+                              ZDeckDownload.chunk(
+                                ${JSONObject.quote(token)},
+                                ${JSONObject.quote(fileName)}, mime,
+                                data.slice(i, i + size),
+                                i + size >= data.length);
+                            }
                           };
                           reader.readAsDataURL(b);
                         })
                         .catch(function () {
-                          ZDeckDownload.saveBase64(
+                          ZDeckDownload.chunk(
                             ${JSONObject.quote(token)},
-                            ${JSONObject.quote(fileName)}, '', '');
+                            ${JSONObject.quote(fileName)}, '', '', true);
                         });
                     })()
                 """.trimIndent()
@@ -1520,31 +1532,106 @@ class MainActivity : Activity() {
         }
     }
 
-    /** One-time-token bridge for blob: downloads only. */
+    /** One-time-token bridge for blob: downloads only, chunked so
+     *  generated videos do not need one giant base64 string. */
     inner class DownloadBridge {
         @JavascriptInterface
-        fun saveBase64(token: String, name: String, mime: String, base64: String) {
+        @Synchronized
+        fun chunk(
+            token: String, name: String, mime: String,
+            base64: String, last: Boolean,
+        ) {
             if (token != downloadToken) return
-            downloadToken = null
-            io.execute {
-                val bytes = try {
-                    if (base64.isBlank()) ByteArray(0)
-                    else Base64.decode(base64, Base64.DEFAULT)
-                } catch (_: Exception) {
-                    ByteArray(0)
+            val tmp = File(cacheDir, "zdeck-download-$token.tmp")
+            try {
+                if (base64.isNotBlank()) {
+                    tmp.appendBytes(Base64.decode(base64, Base64.DEFAULT))
                 }
-                saveToDownloads(
-                    name.ifBlank { downloadName },
-                    mime.ifBlank { "application/octet-stream" },
-                    bytes,
-                )
+            } catch (_: Exception) {
             }
+            if (!last) return
+            downloadToken = null
+            val finalName = name.ifBlank { downloadName }
+            val finalMime = mime.ifBlank { "application/octet-stream" }
+            io.execute { saveFileToDownloads(finalName, finalMime, tmp) }
         }
     }
 
+    private fun saveFileToDownloads(fileName: String, mime: String, tmp: File) {
+        try {
+            if (!tmp.exists() || tmp.length() == 0L) {
+                throw IllegalStateException("file kosong")
+            }
+            if (tmp.length() > 256L * 1024 * 1024) {
+                throw IllegalStateException("file terlalu besar")
+            }
+            val safeName = downloadFileName(fileName, mime)
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS,
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
+                ) ?: throw IllegalStateException("MediaStore menolak")
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    tmp.inputStream().use { it.copyTo(out) }
+                } ?: throw IllegalStateException("tidak bisa menulis file")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                dir.mkdirs()
+                tmp.copyTo(File(dir, safeName), overwrite = true)
+            }
+            mainHandler.post {
+                toast(t(
+                    "$safeName tersimpan di folder Unduhan.",
+                    "$safeName saved to Downloads.",
+                ))
+            }
+        } catch (e: Exception) {
+            mainHandler.post {
+                toast(t("Unduhan gagal: ${e.message}", "Download failed: ${e.message}"))
+            }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Safe name with a real extension (blob names often lack one). */
+    private fun downloadFileName(fileName: String, mime: String): String {
+        var safe = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .trim().ifBlank { "unduhan" }
+        if (!safe.contains('.')) {
+            val ext = when (mime.lowercase()) {
+                "image/png" -> "png"
+                "image/jpeg" -> "jpg"
+                "image/webp" -> "webp"
+                "image/gif" -> "gif"
+                "video/mp4" -> "mp4"
+                "video/webm" -> "webm"
+                "audio/mpeg" -> "mp3"
+                "audio/wav", "audio/x-wav" -> "wav"
+                "application/pdf" -> "pdf"
+                else -> "bin"
+            }
+            safe = "$safe.$ext"
+        }
+        return safe
+    }
+
     private fun saveToDownloads(fileName: String, mime: String, bytes: ByteArray) {
-        val safeName = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
-            .ifBlank { "unduhan" }
+        val safeName = downloadFileName(fileName, mime)
         try {
             if (bytes.isEmpty()) throw IllegalStateException("file kosong")
             if (bytes.size > 64 * 1024 * 1024) {
