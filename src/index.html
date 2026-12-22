@@ -8,7 +8,8 @@
 </head>
 <body>
   <div id="app">
-    <!-- Sidebar akun -->
+    <!-- Sidebar akun: klik akun, chat akun itu yang tampil.
+         Tidak ada tombol grup chat. -->
     <aside id="sidebar">
       <div class="brand">
         <div class="brand-mark">Z</div>
@@ -20,12 +21,13 @@
       <div id="account-list" role="listbox" aria-label="Daftar akun"></div>
       <button id="add-account" class="add-button" type="button">+ Tambah akun</button>
       <div class="sidebar-note">
-        Tiap akun login-nya kepisah total. VPN juga per akun — satu akun
-        bisa lewat Belanda, yang lain langsung.
+        Chat-nya tampilan Z Deck sendiri, per akun. Login tiap akun
+        kepisah total, VPN juga per akun.
       </div>
+      <!-- Satu-satunya pintu pengaturan: satu panel terpusat. -->
+      <button id="open-settings" class="settings-button" type="button">Pengaturan</button>
     </aside>
 
-    <!-- Kolom utama -->
     <main id="main">
       <header id="topbar">
         <div class="topbar-title">
@@ -34,87 +36,54 @@
           <span id="active-status" class="status-text"></span>
         </div>
         <div class="topbar-actions">
-          <button id="reload" type="button" title="Muat ulang halaman akun aktif">Reload</button>
-          <button id="sleep-toggle" type="button">Tidurkan</button>
-          <button id="open-settings" type="button">Pengaturan</button>
+          <button id="toggle-engine" type="button"
+            title="Halaman muse.ai asli akun ini, buat login atau fitur halaman">
+            Halaman Muse asli
+          </button>
+          <button id="reload" type="button" title="Muat ulang mesin akun aktif">Reload</button>
         </div>
       </header>
 
-      <!-- Area konten: webview akun native ditempel Rust di rect ini.
-           Placeholder di bawahnya terlihat saat tidak ada webview yang
-           ditampilkan (belum ada akun / tidur / menghubungkan / terblokir). -->
+      <!-- Muncul hanya saat halaman asli ditampilkan (login/fallback).
+           Di luar rect konten, jadi tidak tertutup webview native. -->
+      <div id="engine-bar" hidden>
+        <span>Ini halaman Muse asli akun ini — buat login atau fitur
+          yang cuma ada di halaman. Chat sehari-hari pakai tampilan Z Deck.</span>
+        <button id="back-to-chat" type="button" class="primary">Balik ke chat Z Deck</button>
+      </div>
+
+      <!-- Area konten: chat buatan Z Deck. Webview native akun adalah
+           mesin tersembunyi di rect ini, hanya tampil saat halaman
+           asli diminta. -->
       <section id="content">
-        <div id="placeholder"></div>
+        <div id="chat">
+          <div id="messages" aria-live="polite"></div>
+          <div id="chat-notice" hidden></div>
+          <div id="composer">
+            <textarea id="composer-input" rows="2"
+              placeholder="Tulis pesan buat akun ini… (Enter kirim, Shift+Enter baris baru)"></textarea>
+            <button id="composer-send" type="button" class="primary">Kirim</button>
+          </div>
+          <div id="chat-status" class="hint"></div>
+        </div>
+        <div id="placeholder" hidden></div>
       </section>
     </main>
 
-    <!-- Panel pengaturan akun aktif -->
-    <section id="settings" hidden aria-label="Pengaturan akun">
+    <!-- SATU panel pengaturan terpusat: semua akun diatur di sini,
+         bukan panel terpisah per akun. -->
+    <section id="settings" hidden aria-label="Pengaturan">
       <div class="settings-card">
         <div class="settings-head">
-          <h2 id="settings-title">Pengaturan akun</h2>
+          <div>
+            <h2>Pengaturan</h2>
+            <p class="hint">Semua akun diatur di panel ini saja — nama,
+              rute VPN, status, tidur, hapus. Satu tempat, tidak pisah-pisah.</p>
+          </div>
           <button id="close-settings" type="button">Tutup</button>
         </div>
-
-        <label class="field">
-          <span>Nama akun</span>
-          <span class="field-row">
-            <input id="set-name" type="text" maxlength="40" placeholder="Mis. Akun utama" />
-            <button id="save-name" type="button">Simpan</button>
-          </span>
-        </label>
-
-        <fieldset class="field">
-          <legend>Rute akun ini</legend>
-          <label class="radio-row">
-            <input id="route-direct" type="radio" name="route" value="direct" />
-            <span><strong>Langsung</strong> — tanpa VPN, IP asli kamu.</span>
-          </label>
-          <label class="radio-row">
-            <input id="route-wireguard" type="radio" name="route" value="wireguard" />
-            <span><strong>WireGuard</strong> — lewat tunnel VPN khusus akun ini saja.</span>
-          </label>
-          <p id="route-hint" class="hint"></p>
-        </fieldset>
-
-        <div class="field">
-          <span>Konfigurasi WireGuard (.conf)</span>
-          <label class="field">
-            <span>Label negara/lokasi</span>
-            <input id="set-label" type="text" maxlength="40" placeholder="Mis. Belanda" />
-          </label>
-          <label class="field">
-            <span>File .conf dari provider</span>
-            <input id="set-conf-file" type="file" accept=".conf,text/plain" />
-          </label>
-          <details>
-            <summary>Atau tempel isi .conf di sini</summary>
-            <textarea id="set-conf-text" rows="6" spellcheck="false"
-              placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = ..."></textarea>
-          </details>
-          <button id="import-conf" type="button" class="primary">Impor &amp; hubungkan</button>
-          <p class="hint">
-            File .conf berisi kunci privat — perlakukan seperti password.
-            Isinya disimpan terenkripsi izin file (0600) di komputer ini saja,
-            tidak pernah ditampilkan lagi. Provider yang bisa: Proton (termasuk
-            gratis), Windscribe, Surfshark, NordVPN, Mullvad. ExpressVPN dan PIA
-            tidak menyediakan .conf WireGuard manual, jadi tidak bisa.
-          </p>
-        </div>
-
-        <div class="field">
-          <span>Status</span>
-          <p id="set-status" class="status-line">—</p>
-          <span class="field-row">
-            <button id="test-ip" type="button">Tes IP</button>
-            <span id="test-result" class="hint"></span>
-          </span>
-        </div>
-
-        <div class="danger-zone">
-          <button id="delete-account" type="button" class="danger">Hapus akun</button>
-          <span class="hint">Login, profil, dan konfigurasi VPN akun ini ikut dihapus.</span>
-        </div>
+        <div id="settings-accounts"></div>
+        <button id="settings-add-account" type="button" class="add-button">+ Tambah akun</button>
       </div>
     </section>
 
