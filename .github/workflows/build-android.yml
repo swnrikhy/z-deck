@@ -1,0 +1,96 @@
+name: Build Z Deck Android APK
+
+# Build APK Android (arm64) di GitHub Actions, tanpa secret dan
+# tanpa npm/Gradle di HP/komputer pemilik. Hasilnya diterbitkan
+# sebagai GitHub Release (prerelease) supaya .apk bisa diunduh
+# langsung tanpa login, nama file utuh.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+      - name: Fetch wireproxy (pinned + SHA-256 verified)
+        run: |
+          node scripts/fetch-wireproxy.mjs aarch64-unknown-linux-gnu
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp src-tauri/binaries/wireproxy-aarch64-unknown-linux-gnu \
+            android/app/src/main/jniLibs/arm64-v8a/libwireproxy.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libwireproxy.so
+      # Kunci tanda tangan dibuat sekali lalu disimpan di cache
+      # Actions (tidak pernah masuk git) supaya APK update bisa
+      # menimpa versi lama tanpa uninstall selama cache masih ada.
+      - name: Restore signing keystore
+        uses: actions/cache@v4
+        with:
+          path: android/.signing
+          key: zdeck-android-signing-v1
+      - name: Generate signing keystore if missing
+        run: |
+          if [ ! -f android/.signing/zdeck.keystore ]; then
+            mkdir -p android/.signing
+            keytool -genkeypair -v \
+              -keystore android/.signing/zdeck.keystore \
+              -alias zdeck -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass zdeck-release -keypass zdeck-release \
+              -dname "CN=Z Deck, O=Z Deck, C=ID"
+          fi
+      - name: Download Gradle
+        run: |
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+      - name: Build APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          /tmp/gradle-8.9/bin/gradle assembleRelease --no-daemon 2>&1 | tee ../build-android.log
+      - name: Publish APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="android-build-${{ github.run_number }}"
+          apk=$(ls android/app/build/outputs/apk/release/*.apk)
+          named="Z-Deck-Android-0.1.${{ github.run_number }}.apk"
+          cp "$apk" "$named"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --prerelease \
+              --title "Z Deck Android build ${{ github.run_number }}" \
+              --notes "APK Android arm64, bukan dari Play Store: unduh, ketuk file-nya, izinkan install aplikasi tidak dikenal sekali. Halaman Muse asli tampil di dalam aplikasi; VPN mengikuti akun yang dibuka."
+          gh release upload "$tag" "$named" --clobber
+      - name: Report build failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Build Android gagal di run ${{ github.run_number }}."
+            echo
+            echo '```'
+            tail -c 50000 build-android.log 2>/dev/null || echo "(build-android.log tidak ada; kegagalan sebelum langkah Build APK)"
+            echo '```'
+          } > failure-android.md
+          gh issue create \
+            --title "CI gagal: build Android run ${{ github.run_number }}" \
+            --body-file failure-android.md
