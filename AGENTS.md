@@ -94,3 +94,30 @@ arm64 + x64 DMG, no secrets); the owner does not run npm locally.
 Real Gmail sign-in and a real provider tunnel can only be proven by
 the owner on their Mac. Report exactly what is proven vs not; never
 claim a DMG exists before the CI artifact does.
+
+## Android app (`android/`, Kotlin native)
+
+- **Native muse.ai page in-app** (owner decision 2026-12-22,
+  supersedes the Android custom-chat preview; the macOS custom
+  chat decision above is unchanged): the open account's real
+  muse.ai page fills the app under the account cards. No recreated
+  chat, no group chat, no group-chat button.
+- **Isolation:** AndroidX WebView `MULTI_PROFILE`, one profile per
+  account, set before any load. Unsupported WebView = refuse to
+  open accounts (fail-closed), never mix sessions.
+- **VPN follows the open account** (Android WebView proxying is
+  process-wide): only the open account's engine exists; its
+  wireproxy tunnel starts and exit IP is proven before the page
+  loads; switching stops the tunnel and destroys the engine
+  (profile persists, no re-login). Fail-closed as on macOS.
+- **wireproxy** ships as `jniLibs/arm64-v8a/libwireproxy.so`,
+  fetched in CI from the pinned official linux_arm64 release
+  (SHA-256 in `scripts/fetch-wireproxy.mjs`), never committed.
+  APK is arm64-only.
+- **One central settings panel** for all accounts, same as macOS.
+- **No user-agent spoofing** for Google sign-in; default UA only.
+  Gmail sign-in in Android WebView is unproven until the owner
+  tries it on their phone.
+- Builds: `.github/workflows/build-android.yml` (APK release
+  `android-build-<run>`, signing key generated once and kept in
+  the Actions cache, never committed). Owner runs no npm/Gradle.

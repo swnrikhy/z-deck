@@ -11,3 +11,12 @@ src-tauri/binaries/
 
 # WireGuard configs contain private keys. Never commit one.
 *.conf
+
+# Android build output, signing key, bundled wireproxy (CI-fetched)
+android/.gradle/
+android/build/
+android/app/build/
+android/.signing/
+android/app/src/main/jniLibs/
+*.apk
+*.keystore
