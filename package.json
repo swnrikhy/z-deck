@@ -1,1 +1,1 @@
-{"description":"Banyak akun Muse dalam satu jendela, VPN per akun.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"z-deck","private":true,"scripts":{"fetch:wireproxy":"node scripts/fetch-wireproxy.mjs","tauri":"tauri"},"type":"module","version":"0.1.0"}
+{"description":"Banyak akun Muse dalam satu jendela, VPN per akun.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"z-deck","private":true,"scripts":{"fetch:wireproxy":"node scripts/fetch-wireproxy.mjs","tauri":"tauri"},"type":"module","version":"0.1.1"}

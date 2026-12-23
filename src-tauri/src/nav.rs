@@ -202,11 +202,17 @@ pub fn init_script() -> &'static str {
     while (node && node.tagName !== 'A') node = node.parentElement;
     if (!node || !node.href) return;
     if (node.hasAttribute('download')) {
-      // Blob/data downloads: tell the shell the intended filename
-      // through a hidden iframe signal, then let the download
-      // proceed a beat later so the name is recorded first. The
-      // download itself is the page's own; we only delay the click.
-      if (node.__zDeckDownloadPass) return;
+      // Blob/data downloads: signal the intended filename through
+      // a hidden iframe, then let the ORIGINAL click proceed
+      // untouched. Never preventDefault + re-click later (owner
+      // report 2026-12-23: downloads did nothing): pages revoke
+      // the blob URL right after their click, so a delayed
+      // synthetic click pointed at a dead blob, and WKWebView
+      // only treats the real click as a download
+      // (shouldPerformDownload). The filename signal is queued
+      // before the download destination is decided; if it ever
+      // loses that race the file still downloads, just with a
+      // fallback name.
       var name = node.getAttribute('download') || '';
       if (!name) {
         try {
@@ -214,24 +220,12 @@ pub fn init_script() -> &'static str {
           name = decodeURIComponent(parts[parts.length - 1] || '');
         } catch (e) { name = ''; }
       }
-      event.preventDefault();
-      event.stopPropagation();
       var frame = document.createElement('iframe');
       frame.style.display = 'none';
       frame.src = '/__z-deck-download-name/' +
         encodeURIComponent(name || 'unduhan');
       document.documentElement.appendChild(frame);
-      var href = node.href;
-      setTimeout(function () {
-        frame.remove();
-        var a = document.createElement('a');
-        a.href = href;
-        a.download = name;
-        a.__zDeckDownloadPass = true;
-        document.documentElement.appendChild(a);
-        a.click();
-        a.remove();
-      }, 250);
+      setTimeout(function () { frame.remove(); }, 1000);
       return;
     }
     var href = isExternal(node.href);

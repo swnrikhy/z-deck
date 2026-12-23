@@ -46,6 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::webview::{DownloadEvent, NewWindowResponse, WebviewBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WindowBuilder,
@@ -166,8 +167,10 @@ struct AppState {
     /// Drives sidebar badges and one notification per new card.
     approval_signals: Mutex<HashMap<String, String>>,
     /// Intended filename for the account's next download, signalled
-    /// by the init script before a blob: download click proceeds.
-    pending_download_names: Mutex<HashMap<String, String>>,
+    /// by the init script as a blob: download click proceeds, with
+    /// when it was signalled so a stale name never labels a later,
+    /// unrelated download.
+    pending_download_names: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -497,7 +500,7 @@ fn nav_decision(app: &AppHandle, account_id: Option<&str>, url: &Url) -> bool {
                 .pending_download_names
                 .lock()
                 .unwrap()
-                .insert(id.to_string(), name);
+                .insert(id.to_string(), (name, Instant::now()));
         }
         return false;
     }
@@ -1071,6 +1074,94 @@ fn unique_download_path(dir: &std::path::Path, name: &str) -> PathBuf {
     dir.join(format!("{stem} ({}){ext}", uuid::Uuid::new_v4()))
 }
 
+/// Download handler shared by account views and auth popups:
+/// files land in the Mac Downloads folder, blob: links included,
+/// existing files never overwritten. The intended filename was
+/// signalled by the init script as the click proceeded; it is
+/// only honoured while fresh, so a name that lost the race
+/// against its own download cannot mislabel the next one.
+fn download_handler(
+    app: AppHandle,
+    account_id: String,
+) -> impl Fn(tauri::Webview, DownloadEvent<'_>) -> bool + Send + Sync {
+    let last_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    move |_webview, event| match event {
+        DownloadEvent::Requested { url, destination } => {
+            let pending = {
+                let state = app.state::<AppState>();
+                let value = state
+                    .pending_download_names
+                    .lock()
+                    .unwrap()
+                    .remove(&account_id);
+                value.and_then(|(name, at)| {
+                    (at.elapsed().as_secs() < 15).then_some(name)
+                })
+            };
+            let fallback = url
+                .path_segments()
+                .and_then(|mut parts| parts.next_back())
+                .filter(|part| !part.is_empty() && part.contains('.'))
+                .map(|part| percent_decode_lossy(part));
+            let name = sanitize_download_name(
+                pending.as_deref().or(fallback.as_deref()).unwrap_or("unduhan"),
+            );
+            if let Ok(dir) = app.path().download_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = unique_download_path(&dir, &name);
+                *last_name.lock().unwrap() = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string());
+                *destination = path;
+            }
+            true
+        }
+        DownloadEvent::Finished { path, success, .. } => {
+            // macOS reports no saved path (API limitation), so the
+            // toast names the file from the Requested event.
+            let saved = path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .or_else(|| last_name.lock().unwrap().take());
+            let message = if success {
+                match saved {
+                    Some(name) => format!("{name} tersimpan di folder Unduhan."),
+                    None => "Unduhan selesai, tersimpan di folder Unduhan.".to_string(),
+                }
+            } else {
+                "Unduhan gagal.".to_string()
+            };
+            let _ = app.emit("shell-toast", message);
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Percent-decode a URL path segment for a download filename;
+/// invalid sequences stay literal instead of failing the name.
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&input[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Create the account's native webview once (lazily, on first open).
 /// Route changes never recreate it; only sleep/wake closes and
 /// recreates it, always from the same isolated profile.
@@ -1104,54 +1195,14 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
     .user_agent(user_agent())
     .initialization_script(nav::init_script())
     .zoom_hotkeys_enabled(true)
-    .on_download(move |_webview, event| {
-        // Downloads land in the Mac Downloads folder, blob: links
-        // included; the intended filename was signalled by the
-        // init script just before the click.
-        match event {
-            DownloadEvent::Requested { url, destination } => {
-                let pending = {
-                    let state = app_download.state::<AppState>();
-                    let value = state
-                        .pending_download_names
-                        .lock()
-                        .unwrap()
-                        .remove(&download_account_id);
-                    value
-                };
-                let fallback = url
-                    .path_segments()
-                    .and_then(|mut parts| parts.next_back())
-                    .filter(|part| !part.is_empty() && part.contains('.'))
-                    .map(|part| part.to_string());
-                let name = sanitize_download_name(
-                    pending.as_deref().or(fallback.as_deref()).unwrap_or("unduhan"),
-                );
-                if let Ok(dir) = app_download.path().download_dir() {
-                    let _ = std::fs::create_dir_all(&dir);
-                    *destination = unique_download_path(&dir, &name);
-                }
-                true
-            }
-            DownloadEvent::Finished { path, success, .. } => {
-                let message = if success {
-                    match path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().to_string())
-                    {
-                        Some(name) => format!("{name} tersimpan di folder Unduhan."),
-                        None => "Unduhan selesai, tersimpan di folder Unduhan.".to_string(),
-                    }
-                } else {
-                    "Unduhan gagal.".to_string()
-                };
-                let _ = app_download.emit("shell-toast", message);
-                true
-            }
-            _ => true,
-        }
-    })
+    // Tauri's native drag-drop handler intercepts OS file drags
+    // before the page sees them, so dropping a file on muse.ai
+    // did nothing (owner report 2026-12-23). Disabling it lets
+    // WKWebView deliver HTML5 dragover/drop with real File
+    // objects to the page, exactly like a browser. Nothing here
+    // consumes Tauri DragDropEvents, so nothing is lost.
+    .disable_drag_drop_handler()
+    .on_download(download_handler(app_download, download_account_id))
     .on_navigation(move |url| nav_decision(&app_nav, Some(&nav_account_id), url))
     .on_new_window(move |url, features| {
         // Pixel popups die silently. Every http/https popup opens
@@ -1197,6 +1248,11 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
             &auth_label,
             WebviewUrl::External(url),
         )
+        .disable_drag_drop_handler()
+        .on_download(download_handler(
+            app_popup.clone(),
+            popup_account.id.clone(),
+        ))
         .title("Masuk")
         .inner_size(popup_w.max(320.0), popup_h.max(420.0))
         .user_agent(user_agent())
@@ -2054,7 +2110,7 @@ pub fn run() {
             });
 
             let window = WindowBuilder::new(app, "main")
-                .title("Z Deck")
+                .title("Z Deck 2")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(760.0, 540.0)
                 .build()?;
@@ -2073,7 +2129,8 @@ pub fn run() {
             // has its own data store and its own forwarder; proxying
             // the shell would route the local UI through one
             // account's tunnel). See AGENTS.md for the Windows note.
-            let shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()));
+            let shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()))
+                .disable_drag_drop_handler();
             window.add_child(
                 shell,
                 LogicalPosition::new(0.0, 0.0),

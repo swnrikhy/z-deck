@@ -50,6 +50,39 @@ feature** — do not add one, and no group-chat button in the sidebar.
   accounts are configured in a single panel (one card per account
   inside it), never separate per-account settings panels.
 
+## Locked decisions (drag/drop, downloads, side-by-side)
+
+- **File drag-drop belongs to the page** (owner report
+  2026-12-23, "ga bisa drag drop file"): every webview (shell,
+  account, auth popup) is built with
+  `disable_drag_drop_handler()`. Tauri's native handler
+  intercepts OS file drags before WKWebView sees them, so
+  muse.ai never got HTML5 dragover/drop. Nothing consumes
+  Tauri DragDropEvents; do not re-enable it.
+- **Downloads: never intercept the click** (same report, "ga
+  bisa download file"): the init script only signals the
+  intended filename through a hidden iframe and lets the
+  original download click proceed. The old
+  preventDefault + delayed synthetic re-click pointed at a
+  blob URL the page had already revoked, so nothing
+  downloaded. Account views and auth popups share
+  `download_handler` (Downloads folder, never overwrite,
+  fresh-name-only, toast names the file since macOS reports
+  no saved path).
+- **Side-by-side installs, never overwrite** (owner decision
+  2026-12-23, "update-nya jangan nimpa"): the Mac app ships
+  as **Z Deck 2** (`productName`, version 0.1.1) so dragging
+  it into Applications sits next to the old Z Deck instead
+  of replacing it; the owner can roll back by opening the
+  old app. The bundle identifier stays
+  `app.zdeck.desktop`, so accounts/VPN data are shared with
+  the old install — quit one before opening the other. Do
+  not rename it back to plain Z Deck without the owner
+  saying the old version may be replaced. The CI workflow
+  still names the DMG file `Z-Deck-0.1.0-macOS-x64.dmg`
+  (workflow files cannot be pushed through the GitHub
+  connector); the app inside is Z Deck 2.
+
 ## Locked decisions
 
 - **VPN is per account** (owner decision, supersedes the old app's

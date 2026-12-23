@@ -401,7 +401,7 @@ function renderSettingsInfo() {
     box.appendChild(el("strong", null, t("updates")));
     const line = el("p", "hint", updateInfo
       ? (updateInfo.updateAvailable
-          ? `Versi baru tersedia: ${updateInfo.latestName} (build ${updateInfo.latestBuild}). Versi terpasang build ${updateInfo.currentBuild || "?"}. Unduh DMG-nya, install menimpa versi lama, data akun dan VPN tetap.`
+          ? `Versi baru tersedia: ${updateInfo.latestName} (build ${updateInfo.latestBuild}). Versi terpasang build ${updateInfo.currentBuild || "?"}. Unduh DMG-nya, pasang berdampingan, jangan menimpa versi lama; data akun dan VPN tetap sama.`
           : `Sudah versi terbaru (build ${updateInfo.currentBuild || updateInfo.latestBuild}).`)
       : "Mengecek pembaruan…");
     box.appendChild(line);

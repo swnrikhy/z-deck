@@ -25,7 +25,8 @@ sidebar kalau akun lain ada balasan/approval menunggu, **cek update
 otomatis**, ingat akun terakhir dibuka, mode gelap/terang mengikuti
 sistem, tombol layar penuh video mengikuti bentuk videonya (vertikal
 tetap tegak), dan unduhan dari halaman Muse — termasuk gambar/video
-link blob — masuk **folder Unduhan (Downloads)** Mac.
+link blob — masuk **folder Unduhan (Downloads)** Mac. File juga bisa
+**drag-drop langsung** dari Finder ke halaman Muse.
 
 ## Cara build (di GitHub Actions, tanpa npm di komputermu)
 
@@ -48,9 +49,13 @@ komputermu.
 
 ## Cara install DMG
 
-1. Buka file `.dmg`, seret **Z Deck** ke folder **Applications**.
+1. Buka file `.dmg`, seret **Z Deck 2** ke folder **Applications**.
+   Namanya sengaja beda dari versi lama supaya **berdampingan, tidak
+   menimpa**: Z Deck lama tetap ada buat balik kalau perlu. Data
+   akun/VPN sama dengan versi lama; tutup satu dulu sebelum membuka
+   yang lain.
 2. Aplikasi ini **belum ditandatangani** (unsigned), jadi macOS akan
-   menolak klik pertama. Klik kanan ikon Z Deck → **Open** → **Open**
+   menolak klik pertama. Klik kanan ikon Z Deck 2 → **Open** → **Open**
    lagi di dialog peringatan. Cukup sekali; setelah itu buka seperti biasa.
 3. Butuh **macOS 14** atau lebih baru.
 
