@@ -20,9 +20,11 @@
 //! third exits in the US — they never disturb each other.
 //!
 //! Switching the upstream aborts every live connection, so a connection
-//! opened on the old route can never linger into the new one. Only
-//! SOCKS5 CONNECT is served; UDP ASSOCIATE is refused so QUIC/UDP can
-//! never bypass the route through this proxy.
+//! opened on the old route can never linger into the new one. SOCKS5
+//! CONNECT is served, and HTTP CONNECT too (some WebKit proxy paths
+//! speak CONNECT to the proxy endpoint; a refused handshake there
+//! paints as a white, empty page). UDP ASSOCIATE is refused so
+//! QUIC/UDP can never bypass the route through this proxy.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -153,7 +155,8 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
     let mut header = [0u8; 2];
     client.read_exact(&mut header)?;
     if header[0] != 0x05 {
-        return Ok(());
+        // Not SOCKS5: an HTTP proxy request (CONNECT for https).
+        return serve_http_connect(client, inner, id, &header);
     }
     let mut methods = vec![0u8; header[1] as usize];
     client.read_exact(&mut methods)?;
@@ -239,7 +242,7 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
     }
 
     register(inner, id, &upstream);
-    reply(client, 0x00)?;
+    reply_bound(client, upstream.local_addr().ok())?;
 
     client.set_read_timeout(None)?;
     client.set_write_timeout(None)?;
@@ -255,6 +258,126 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
 fn reply(client: &mut TcpStream, code: u8) -> io::Result<()> {
     // VER, REP, RSV, ATYP=IPv4, BND.ADDR 0.0.0.0, BND.PORT 0
     client.write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+}
+
+/// Success reply carrying the real bound address; some SOCKS
+/// clients (WebKit's Network framework among them) are stricter
+/// about an all-zero BND.ADDR/BND.PORT than browsers are.
+fn reply_bound(client: &mut TcpStream, bound: Option<SocketAddr>) -> io::Result<()> {
+    match bound {
+        Some(SocketAddr::V4(addr)) => {
+            let mut out = vec![0x05, 0x00, 0x00, 0x01];
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+            client.write_all(&out)
+        }
+        Some(SocketAddr::V6(addr)) => {
+            let mut out = vec![0x05, 0x00, 0x00, 0x04];
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+            client.write_all(&out)
+        }
+        None => reply(client, 0x00),
+    }
+}
+
+/// HTTP CONNECT proxying on the same endpoint, same upstream rules
+/// (Blocked rejects, Direct dials, Socks5 chains into the tunnel).
+/// Only CONNECT is served; plain absolute-form http requests are
+/// refused rather than rewritten.
+fn serve_http_connect(
+    client: &mut TcpStream,
+    inner: &Inner,
+    id: u64,
+    prefix: &[u8; 2],
+) -> io::Result<()> {
+    // Read the request head (bounded), starting with the two bytes
+    // already consumed by the SOCKS sniff.
+    let mut head = prefix.to_vec();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+        if client.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let Some(request_line) = text.lines().next() else {
+        return Ok(());
+    };
+    let mut parts = request_line.split_whitespace();
+    if parts.next() != Some("CONNECT") {
+        let _ = client.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+        );
+        return Ok(());
+    }
+    let Some(authority) = parts.next() else {
+        return Ok(());
+    };
+    let Some((host, port)) = parse_authority(authority) else {
+        let _ = client.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+        );
+        return Ok(());
+    };
+    let target = match host.parse::<IpAddr>() {
+        Ok(ip) => Target::Ip(ip),
+        Err(_) => Target::Domain(host),
+    };
+
+    let (mode, generation) = inner.mode.lock().unwrap().clone();
+    let upstream = match &mode {
+        Upstream::Blocked => {
+            let _ = client.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            );
+            return Ok(());
+        }
+        Upstream::Direct => dial_direct(&target, port),
+        Upstream::Socks5 { port: upstream_port } => {
+            dial_socks5(*upstream_port, &target, port)
+        }
+    };
+    let mut upstream = match upstream {
+        Ok(stream) => stream,
+        Err(_) => {
+            let _ = client.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            );
+            return Ok(());
+        }
+    };
+    if inner.mode.lock().unwrap().1 != generation {
+        let _ = upstream.shutdown(Shutdown::Both);
+        let _ = client.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+        );
+        return Ok(());
+    }
+    register(inner, id, &upstream);
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    client.set_read_timeout(None)?;
+    client.set_write_timeout(None)?;
+    upstream.set_read_timeout(None)?;
+    upstream.set_write_timeout(None)?;
+    let _ = upstream.set_nodelay(true);
+    relay(client, &mut upstream);
+    let _ = upstream.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+/// `host:port` or `[ipv6]:port` from a CONNECT request line.
+fn parse_authority(authority: &str) -> Option<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        return Some((host.to_string(), port.parse().ok()?));
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
 }
 
 fn relay(client: &mut TcpStream, upstream: &mut TcpStream) {
@@ -570,6 +693,58 @@ mod tests {
         let mut reply = [0u8; 10];
         stream.read_exact(&mut reply).unwrap();
         assert_eq!(reply[1], 0x07, "UDP must not bypass the route");
+    }
+
+    #[test]
+    fn http_connect_forwards_tcp_and_blocked_refuses() {
+        let echo = echo_server();
+        let forwarder = Forwarder::start().unwrap();
+        let port: u16 = forwarder
+            .proxy_url()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Blocked first: CONNECT must be refused, never direct.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).contains("403"),
+            "blocked CONNECT must refuse"
+        );
+        drop(stream);
+
+        forwarder.set_mode(Upstream::Direct);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        // Read the 200 head, then echo through the tunnel.
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).contains("200"));
+        echo_roundtrip(&mut stream, b"hello connect");
     }
 
     #[test]

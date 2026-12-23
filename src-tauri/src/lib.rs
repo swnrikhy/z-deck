@@ -761,6 +761,37 @@ fn monitor_loop(app: AppHandle) {
 /// page is left alone otherwise. Account pages get no IPC.
 const APPROVAL_POLL_JS: &str = r#"(function () {
   try {
+    // Blank-page self-heal (owner screenshot 2026-12-23: account
+    // page painted white and empty): if the document finished
+    // loading (or has been loading for 20s+) and still has no
+    // visible text or controls, reload — at most 3 times per tab
+    // session, counter reset as soon as real content appears.
+    var bodyText = document.body
+      ? (document.body.innerText || '').trim() : '';
+    var hasControls = !!document.querySelector(
+      'button,input,textarea,[role="button"]');
+    if (bodyText.length < 5 && !hasControls) {
+      var age = Date.now() - performance.timeOrigin;
+      var settled = document.readyState === 'complete' && age > 6000;
+      var stalled = document.readyState !== 'complete' && age > 20000;
+      if ((settled || stalled) && location.protocol === 'https:') {
+        var tries = 0;
+        try {
+          tries = parseInt(
+            sessionStorage.getItem('__zDeckBlankReloads') || '0', 10) || 0;
+        } catch (e) {}
+        if (tries < 3) {
+          try {
+            sessionStorage.setItem(
+              '__zDeckBlankReloads', String(tries + 1));
+          } catch (e) {}
+          location.reload();
+          return;
+        }
+      }
+    } else {
+      try { sessionStorage.removeItem('__zDeckBlankReloads'); } catch (e) {}
+    }
     var strong = ['approve','allow once','allow','always allow',
       'setujui','izinkan sekali','izinkan','selalu izinkan',
       'ya, izinkan','yes, allow'];
@@ -900,6 +931,18 @@ fn refresh_visibility(app: &AppHandle) {
                 let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
                 let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
                 let _ = webview.show();
+                // A watcher created hidden can sit on about:blank
+                // without ever loading; showing it must load the
+                // real muse.ai page, not a white void.
+                let blank = webview
+                    .url()
+                    .map(|url| url.as_str() == "about:blank")
+                    .unwrap_or(false);
+                if blank {
+                    if let Ok(home) = Url::parse(HOME_URL) {
+                        let _ = webview.navigate(home);
+                    }
+                }
             } else {
                 let _ = webview.hide();
             }
@@ -1146,19 +1189,58 @@ fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
     let _ = app.emit("refit-bounds", ());
 }
 
+/// Vertical offset between the shell viewport and the native
+/// account-webview coordinate space. On macOS the shell starts
+/// below the window titlebar, but child account webviews are
+/// positioned from the top of the whole window frame (titlebar
+/// included) — owner screenshot 2026-12-23: content rect y=52
+/// painted at frame y=52, overlapping the topbar's lower half and
+/// cutting off the reload/fullscreen/VPN-status controls. The
+/// titlebar height is outer minus inner window height.
+fn frame_top_offset(window: &tauri::window::Window) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        if let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) {
+            let offset = (outer.height as f64 - inner.height as f64) / scale;
+            return offset.clamp(0.0, 64.0);
+        }
+        0.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        0.0
+    }
+}
+
 /// Clamp the frontend-reported content rect inside the window and
 /// clear of the sidebar/topbar, so the native account view can never
 /// cover the shell chrome or spill past the window edge.
-fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: f64) -> Bounds {
+/// `top_offset` is the titlebar height (see frame_top_offset): the
+/// reported rect is in shell-viewport coordinates, the native view
+/// is placed in window-frame coordinates.
+fn clamp_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    inner_w: f64,
+    inner_h: f64,
+    top_offset: f64,
+) -> Bounds {
     // Sidebar is a drawer: the shell reports a content rect that
     // already excludes it while open, so x may legitimately be 0.
     let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
-    let y = y.clamp(TOPBAR_H, (inner_h - 50.0).max(TOPBAR_H));
+    let y = (y + top_offset).clamp(
+        TOPBAR_H + top_offset,
+        (inner_h + top_offset - 50.0).max(TOPBAR_H + top_offset),
+    );
     Bounds {
         x,
         y,
         width: width.clamp(50.0, (inner_w - x).max(50.0)),
-        height: height.clamp(50.0, (inner_h - y).max(50.0)),
+        height: height.clamp(50.0, (inner_h + top_offset - y).max(50.0)),
     }
 }
 
@@ -1324,15 +1406,20 @@ fn set_bounds(
         // Shell overlay (settings) covers the content area.
         *state.bounds_hidden.lock().unwrap() = true;
     } else {
-        let (inner_w, inner_h) = app
+        let (inner_w, inner_h, top_offset) = app
             .get_window("main")
             .and_then(|w| {
                 let size = w.inner_size().ok()?;
                 let scale = w.scale_factor().unwrap_or(1.0);
-                Some((size.width as f64 / scale, size.height as f64 / scale))
+                Some((
+                    size.width as f64 / scale,
+                    size.height as f64 / scale,
+                    frame_top_offset(&w),
+                ))
             })
-            .unwrap_or((1280.0, 800.0));
-        *state.bounds.lock().unwrap() = clamp_bounds(x, y, width, height, inner_w, inner_h);
+            .unwrap_or((1280.0, 800.0, 0.0));
+        *state.bounds.lock().unwrap() =
+            clamp_bounds(x, y, width, height, inner_w, inner_h, top_offset);
         *state.bounds_hidden.lock().unwrap() = false;
     }
     drop(state);
@@ -1852,6 +1939,16 @@ pub fn run() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0)
                 .build()?;
+            // Account webviews are placed in window-frame
+            // coordinates (titlebar included); seed the default
+            // bounds with the titlebar offset so watchers created
+            // below do not paint over the topbar before the shell
+            // first reports its content rect.
+            {
+                let state = app.state::<AppState>();
+                let mut bounds = state.bounds.lock().unwrap();
+                bounds.y = TOPBAR_H + frame_top_offset(&window);
+            }
 
             // Shell webview: no proxy on macOS/Linux (each account
             // has its own data store and its own forwarder; proxying
@@ -1944,14 +2041,19 @@ mod tests {
 
     #[test]
     fn bounds_never_cover_chrome_or_leave_window() {
-        let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0);
+        let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0, 0.0);
         assert_eq!(b.x, 0.0);
         assert_eq!(b.y, TOPBAR_H);
         assert_eq!(b.x + b.width, 1280.0);
         assert_eq!(b.y + b.height, 800.0);
         // Sidebar-open rect passes through unchanged.
-        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0);
+        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0, 0.0);
         assert_eq!((b.x, b.y, b.width, b.height), (280.0, 52.0, 1000.0, 748.0));
+        // macOS titlebar offset: shell rect y=52 must land at frame
+        // y=52+28, clear of the topbar, bottom flush with the frame.
+        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0, 28.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (280.0, 80.0, 1000.0, 748.0));
+        assert_eq!(b.y + b.height, 828.0);
     }
 
     #[test]

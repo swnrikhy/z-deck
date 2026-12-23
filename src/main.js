@@ -651,12 +651,16 @@ function setSettingsOpen(open, section) {
   deleteArmed.clear();
   if (open) renderSettings();
   reportBounds();
+  requestAnimationFrame(reportBounds);
 }
 
 function setSidebarOpen(open) {
   sidebarOpen = open;
   $("sidebar").hidden = !open;
   reportBounds();
+  // Re-report after layout settles so the native view never keeps
+  // a stale rect from before the drawer opened/closed.
+  requestAnimationFrame(reportBounds);
 }
 
 async function checkForUpdates(manual) {

@@ -95,7 +95,16 @@ feature** — do not add one, and no group-chat button in the sidebar.
   so x may be 0. Frontend reports 0x0 while settings covers the
   content area. Keep CSS and Rust constants in sync. The native
   view paints for the active, awake, route-proven account; other
-  awake accounts stay alive hidden as watchers.
+  awake accounts stay alive hidden as watchers. **macOS titlebar
+  offset (owner screenshot 2026-12-23, build-24):** the shell
+  viewport starts below the window titlebar but native account
+  webviews are positioned from the top of the whole window frame,
+  so Rust adds the titlebar height (outer − inner window height,
+  `frame_top_offset`) to the reported y — without it the account
+  page paints over the topbar's lower half and cuts off the
+  reload/fullscreen/VPN-status controls. A shown account sitting
+  on `about:blank` is navigated home, and the 4s poll reloads a
+  settled-but-empty page at most 3 times (white-void self-heal).
 - **Tunnel death:** wireproxy process exit blocks that account
   immediately (monitor loop). `/readyz` pong staleness is not a
   death signal after connect (ICMP rate-limiting false alarms);

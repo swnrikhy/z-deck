@@ -57,14 +57,14 @@ textarea { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
   font-size: 20px; line-height: 1; padding: 6px 8px;
 }
 #hamburger:hover { background: #1c2733; }
-#active-name { font-weight: 700; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#active-name { font-weight: 700; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
 .topbar-spacer { flex: 1; }
 .icon-button {
   background: transparent; border: 0; color: #c7d2dd;
-  font-size: 18px; line-height: 1; padding: 6px 8px;
+  font-size: 18px; line-height: 1; padding: 6px 8px; flex: 0 0 auto;
 }
 .icon-button:hover:not(:disabled) { background: #1c2733; color: #fff; }
-.vpn-status { font-weight: 700; font-size: 14px; white-space: nowrap; color: #4ade80; }
+.vpn-status { font-weight: 700; font-size: 14px; white-space: nowrap; color: #4ade80; flex: 0 0 auto; }
 .vpn-status.warn { color: #facc15; }
 .vpn-status.bad { color: #f87171; }
 .vpn-status.idle { color: #8b98a5; }
