@@ -402,10 +402,16 @@ fn dial_direct(target: &Target, port: u16) -> io::Result<TcpStream> {
     match target {
         Target::Ip(ip) => TcpStream::connect_timeout(&SocketAddr::new(*ip, port), CONNECT_TIMEOUT),
         // Direct mode resolves locally, exactly like no proxy at all.
+        // IPv4 first with a short timeout: on networks where IPv6 is
+        // advertised but dead, trying it first with a long timeout
+        // paints the account page white for ages.
         Target::Domain(domain) => {
+            let mut addrs: Vec<SocketAddr> =
+                (domain.as_str(), port).to_socket_addrs()?.collect();
+            addrs.sort_by_key(|addr| addr.is_ipv6());
             let mut last_error: Option<io::Error> = None;
-            for addr in (domain.as_str(), port).to_socket_addrs()? {
-                match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(6)) {
                     Ok(stream) => return Ok(stream),
                     Err(e) => last_error = Some(e),
                 }

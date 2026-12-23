@@ -42,7 +42,7 @@ mod wg;
 
 use forwarder::{Forwarder, Upstream};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,6 +131,14 @@ struct Runtime {
 }
 
 #[derive(Clone, Copy)]
+struct Layout {
+    sidebar_open: bool,
+    settings_open: bool,
+    viewport_w: f64,
+    viewport_h: f64,
+}
+
+#[derive(Clone, Copy)]
 struct Bounds {
     x: f64,
     y: f64,
@@ -143,10 +151,17 @@ struct AppState {
     persist: Mutex<Persist>,
     runtimes: Mutex<HashMap<String, Runtime>>,
     bounds: Mutex<Bounds>,
-    /// True while the settings panel (or any shell overlay) covers
-    /// the content area: the native account view must hide, or it
-    /// would paint over the panel.
-    bounds_hidden: Mutex<bool>,
+    /// Shell layout the account-view rect is computed from in Rust
+    /// (sidebar drawer open, settings overlay open, shell viewport
+    /// size in CSS px). The frontend reports layout state, never a
+    /// raw rect: a stale or mis-scaled rect used to paint the native
+    /// account page over the sidebar/topbar, so clicks meant for
+    /// "+ Tambah akun" landed on the page underneath.
+    layout: Mutex<Layout>,
+    /// Accounts whose page stayed blank after the self-heal reloads:
+    /// their native view hides and the shell placeholder explains,
+    /// instead of a white void with no way out.
+    blank_accounts: Mutex<HashSet<String>>,
     /// Last approval-detector signature per account ("" = none).
     /// Drives sidebar badges and one notification per new card.
     approval_signals: Mutex<HashMap<String, String>>,
@@ -171,6 +186,9 @@ struct AccountView {
     /// Reply/approval waiting count for the sidebar badge
     /// (0 for the active or a sleeping account).
     badge: u32,
+    /// Page stayed blank after self-heal reloads; shell shows its
+    /// placeholder with a reload button instead of the white page.
+    blank: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -322,6 +340,7 @@ fn snapshot(app: &AppHandle) -> StateView {
     let persist = state.persist.lock().unwrap().clone();
     let runtimes = state.runtimes.lock().unwrap();
     let signals = state.approval_signals.lock().unwrap();
+    let blank = state.blank_accounts.lock().unwrap();
     let accounts = persist
         .accounts
         .iter()
@@ -347,6 +366,7 @@ fn snapshot(app: &AppHandle) -> StateView {
                 status: status.to_string(),
                 exit_ip: runtime.and_then(|r| r.exit_ip.clone()),
                 error: runtime.and_then(|r| r.error.clone()),
+                blank: blank.contains(&account.id),
                 badge: if account.sleeping
                     || persist.active_id.as_deref() == Some(account.id.as_str())
                 {
@@ -485,7 +505,28 @@ fn nav_decision(app: &AppHandle, account_id: Option<&str>, url: &Url) -> bool {
         let _ = app.emit("shell-toast", message);
         return false;
     }
+    if let Some(payload) = nav::signal_payload(url, nav::BLANK_PREFIX) {
+        if let Some(id) = account_id {
+            let changed = {
+                let state = app.state::<AppState>();
+                let mut blank = state.blank_accounts.lock().unwrap();
+                if payload == "1" {
+                    blank.insert(id.to_string())
+                } else {
+                    blank.remove(id)
+                }
+            };
+            if changed {
+                refresh_visibility(app);
+                emit_state(app);
+            }
+        }
+        return false;
+    }
     if nav::is_signal(url) {
+        // Deliberate external link click, signalled by the init
+        // script: this is the only path that opens the system
+        // browser from an account page.
         if let Some(target) = nav::parse_signal(url) {
             open_external(&target);
         }
@@ -495,13 +536,10 @@ fn nav_decision(app: &AppHandle, account_id: Option<&str>, url: &Url) -> bool {
     if nav::is_tracking_url(url) {
         return false;
     }
-    if nav::navigation_allowed(url) {
-        return true;
-    }
-    if let Some(target) = nav::external_target(url) {
-        open_external(&target);
-    }
-    false
+    // Plain navigations (login redirects through unlisted provider
+    // hosts, embeds/subframes) stay in-app. Handing them to the
+    // system browser was the "tambah akun kelempar ke browser" bug.
+    nav::navigation_allowed(url)
 }
 
 // ------------------------------------------------------------ runtime/route
@@ -760,6 +798,17 @@ fn monitor_loop(app: AppHandle) {
 /// intercepted navigation only when the signature changes, so the
 /// page is left alone otherwise. Account pages get no IPC.
 const APPROVAL_POLL_JS: &str = r#"(function () {
+  function signal(path) {
+    // Hidden iframe, never location.assign: signalling must not
+    // disturb the account page's own navigation/load.
+    try {
+      var frame = document.createElement('iframe');
+      frame.style.display = 'none';
+      frame.src = path;
+      (document.documentElement || document.body).appendChild(frame);
+      setTimeout(function () { frame.remove(); }, 1000);
+    } catch (e) {}
+  }
   try {
     // Blank-page self-heal (owner screenshot 2026-12-23: account
     // page painted white and empty): if the document finished
@@ -788,9 +837,29 @@ const APPROVAL_POLL_JS: &str = r#"(function () {
           location.reload();
           return;
         }
+        // Still blank after the self-heal reloads: tell the shell
+        // once, so it hides this white page and shows its
+        // placeholder with a reload button instead.
+        var signalled = false;
+        try {
+          signalled = !!sessionStorage.getItem('__zDeckBlankSignalled');
+        } catch (e) {}
+        if (!signalled) {
+          try {
+            sessionStorage.setItem('__zDeckBlankSignalled', '1');
+          } catch (e) {}
+          signal('/__z-deck-blank/1');
+        }
+        return;
       }
     } else {
-      try { sessionStorage.removeItem('__zDeckBlankReloads'); } catch (e) {}
+      try {
+        if (sessionStorage.getItem('__zDeckBlankSignalled')) {
+          sessionStorage.removeItem('__zDeckBlankSignalled');
+          signal('/__z-deck-blank/0');
+        }
+        sessionStorage.removeItem('__zDeckBlankReloads');
+      } catch (e) {}
     }
     var strong = ['approve','allow once','allow','always allow',
       'setujui','izinkan sekali','izinkan','selalu izinkan',
@@ -841,7 +910,7 @@ const APPROVAL_POLL_JS: &str = r#"(function () {
     }
     if (window.__zDeckApprovalSig !== sig) {
       window.__zDeckApprovalSig = sig;
-      location.assign('/__z-deck-approval/' +
+      signal('/__z-deck-approval/' +
         encodeURIComponent(sig || 'none'));
     }
   } catch (e) {}
@@ -904,8 +973,25 @@ fn ensure_watchers(app: &AppHandle) {
 fn refresh_visibility(app: &AppHandle) {
     let state = app.state::<AppState>();
     let persist = state.persist.lock().unwrap().clone();
-    let bounds = *state.bounds.lock().unwrap();
-    let hidden = *state.bounds_hidden.lock().unwrap();
+    // Bounds are computed here, from the shell layout + viewport,
+    // every time — never trusted from a frontend-reported rect.
+    let bounds = {
+        let layout = *state.layout.lock().unwrap();
+        let top_offset = app
+            .get_window("main")
+            .map(|w| frame_top_offset(&w))
+            .unwrap_or(0.0);
+        let computed = compute_bounds(
+            layout.viewport_w,
+            layout.viewport_h,
+            layout.sidebar_open,
+            top_offset,
+        );
+        *state.bounds.lock().unwrap() = computed;
+        computed
+    };
+    let hidden = state.layout.lock().unwrap().settings_open;
+    let blank = state.blank_accounts.lock().unwrap().clone();
     let decisions: Vec<(String, bool)> = {
         let runtimes = state.runtimes.lock().unwrap();
         persist
@@ -919,6 +1005,7 @@ fn refresh_visibility(app: &AppHandle) {
                 let show = !hidden
                     && !account.sleeping
                     && viewable
+                    && !blank.contains(&account.id)
                     && persist.active_id.as_deref() == Some(account.id.as_str());
                 (account_label(&account.id), show)
             })
@@ -1067,16 +1154,14 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
     })
     .on_navigation(move |url| nav_decision(&app_nav, Some(&nav_account_id), url))
     .on_new_window(move |url, features| {
-        // Pixel popups die silently; other external links go to the
-        // system browser; only in-app (auth) popups open, with the
-        // same profile + same forwarder as the account.
-        if nav::is_tracking_url(&url) {
-            return NewWindowResponse::Deny;
-        }
-        if !nav::navigation_allowed(&url) {
-            if let Some(target) = nav::external_target(&url) {
-                open_external(&target);
-            }
+        // Pixel popups die silently. Every http/https popup opens
+        // in-app with the same profile + same forwarder as the
+        // account: sign-in popups go to provider hosts we cannot
+        // enumerate, and handing them to the system browser was the
+        // "tambah akun kelempar ke browser" bug. Deliberate external
+        // link clicks never reach here — the init script intercepts
+        // them and signals the system browser itself.
+        if nav::is_tracking_url(&url) || !nav::navigation_allowed(&url) {
             return NewWindowResponse::Deny;
         }
         let auth_label = format!("auth-{}", uuid::Uuid::new_v4());
@@ -1094,7 +1179,14 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
         // Close the popup and reload the account once auth returns
         // to muse.ai — but only if the popup actually visited an
         // auth host first, so a plain muse.ai popup is not killed.
-        let visited_auth = Arc::new(AtomicBool::new(false));
+        // A popup that starts anywhere but muse.ai is an auth flow:
+        // when it returns to muse.ai, close it and reload the
+        // account. A plain muse.ai popup is left alone.
+        let starts_on_muse = url
+            .host_str()
+            .map(|host| host == "muse.ai" || host.ends_with(".muse.ai"))
+            .unwrap_or(false);
+        let visited_auth = Arc::new(AtomicBool::new(!starts_on_muse));
         let visited_nav = visited_auth.clone();
         let app_close = app_popup.clone();
         let auth_label_close = auth_label.clone();
@@ -1200,12 +1292,16 @@ fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
 fn frame_top_offset(window: &tauri::window::Window) -> f64 {
     #[cfg(target_os = "macos")]
     {
+        // Owner screenshots 2026-12-23 (build-24 and build-26): the
+        // account page painted 28px too high, over the topbar's
+        // lower half. outer-inner can report 0 on macOS, so never
+        // go below the standard 28px titlebar.
         let scale = window.scale_factor().unwrap_or(1.0);
         if let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) {
             let offset = (outer.height as f64 - inner.height as f64) / scale;
-            return offset.clamp(0.0, 64.0);
+            return offset.clamp(28.0, 64.0);
         }
-        0.0
+        28.0
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1214,33 +1310,37 @@ fn frame_top_offset(window: &tauri::window::Window) -> f64 {
     }
 }
 
-/// Clamp the frontend-reported content rect inside the window and
-/// clear of the sidebar/topbar, so the native account view can never
-/// cover the shell chrome or spill past the window edge.
-/// `top_offset` is the titlebar height (see frame_top_offset): the
-/// reported rect is in shell-viewport coordinates, the native view
-/// is placed in window-frame coordinates.
-fn clamp_bounds(
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    inner_w: f64,
-    inner_h: f64,
+/// Sidebar drawer width; must match styles.css
+/// (`width: min(280px, 38vw)`), so the native account view starts
+/// exactly where the shell content area starts at any window size.
+fn sidebar_width(viewport_w: f64) -> f64 {
+    (viewport_w * 0.38).min(280.0)
+}
+
+/// Account-view rect computed in Rust from the shell layout +
+/// viewport (CSS px), so it is responsive by construction: resize
+/// the window, open/close the drawer, and the rect follows. The
+/// reported viewport is the shell's, the native view is placed in
+/// window-frame coordinates (see frame_top_offset), hence
+/// `y = TOPBAR_H + top_offset` and the bottom flush with the frame.
+fn compute_bounds(
+    viewport_w: f64,
+    viewport_h: f64,
+    sidebar_open: bool,
     top_offset: f64,
 ) -> Bounds {
-    // Sidebar is a drawer: the shell reports a content rect that
-    // already excludes it while open, so x may legitimately be 0.
-    let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
-    let y = (y + top_offset).clamp(
-        TOPBAR_H + top_offset,
-        (inner_h + top_offset - 50.0).max(TOPBAR_H + top_offset),
-    );
+    let viewport_w = viewport_w.max(320.0);
+    let viewport_h = viewport_h.max(320.0);
+    let x = if sidebar_open {
+        sidebar_width(viewport_w)
+    } else {
+        0.0
+    };
     Bounds {
         x,
-        y,
-        width: width.clamp(50.0, (inner_w - x).max(50.0)),
-        height: height.clamp(50.0, (inner_h + top_offset - y).max(50.0)),
+        y: TOPBAR_H + top_offset,
+        width: (viewport_w - x).max(50.0),
+        height: (viewport_h - TOPBAR_H).max(50.0),
     }
 }
 
@@ -1391,38 +1491,27 @@ fn switch_account(
     Ok(snapshot(&app))
 }
 
+/// Shell reports layout state (drawer/settings open + its viewport
+/// size); Rust computes the native account-view rect from it.
 #[tauri::command]
-fn set_bounds(
+fn set_layout(
     app: AppHandle,
     webview: tauri::Webview,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    sidebar_open: bool,
+    settings_open: bool,
+    viewport_w: f64,
+    viewport_h: f64,
 ) -> Result<(), String> {
     ensure_shell(&webview)?;
-    let state = app.state::<AppState>();
-    if width < 10.0 || height < 10.0 {
-        // Shell overlay (settings) covers the content area.
-        *state.bounds_hidden.lock().unwrap() = true;
-    } else {
-        let (inner_w, inner_h, top_offset) = app
-            .get_window("main")
-            .and_then(|w| {
-                let size = w.inner_size().ok()?;
-                let scale = w.scale_factor().unwrap_or(1.0);
-                Some((
-                    size.width as f64 / scale,
-                    size.height as f64 / scale,
-                    frame_top_offset(&w),
-                ))
-            })
-            .unwrap_or((1280.0, 800.0, 0.0));
-        *state.bounds.lock().unwrap() =
-            clamp_bounds(x, y, width, height, inner_w, inner_h, top_offset);
-        *state.bounds_hidden.lock().unwrap() = false;
+    {
+        let state = app.state::<AppState>();
+        *state.layout.lock().unwrap() = Layout {
+            sidebar_open,
+            settings_open,
+            viewport_w,
+            viewport_h,
+        };
     }
-    drop(state);
     refresh_visibility(&app);
     Ok(())
 }
@@ -1436,11 +1525,32 @@ fn reload_account(
     ensure_shell(&webview)?;
     let account = get_account(&app, &id)?;
     ensure_webview(&app, &account)?;
-    if let Some(webview) = app.get_webview(&account_label(&id)) {
-        webview
-            .reload()
-            .map_err(|e| format!("Tidak bisa memuat ulang: {e}"))?;
+    {
+        let state = app.state::<AppState>();
+        state.blank_accounts.lock().unwrap().remove(&id);
     }
+    if let Some(webview) = app.get_webview(&account_label(&id)) {
+        // Reload means "show me this account's Muse page": if the
+        // page wandered off muse.ai (redirect, blank void), go home
+        // instead of reloading the wrong page.
+        let on_muse = webview
+            .url()
+            .map(|url| {
+                url.host_str()
+                    .map(|host| host == "muse.ai" || host.ends_with(".muse.ai"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if on_muse {
+            webview
+                .reload()
+                .map_err(|e| format!("Tidak bisa memuat ulang: {e}"))?;
+        } else if let Ok(home) = Url::parse(HOME_URL) {
+            let _ = webview.navigate(home);
+        }
+    }
+    refresh_visibility(&app);
+    emit_state(&app);
     Ok(snapshot(&app))
 }
 
@@ -1511,6 +1621,9 @@ fn set_sleeping(
         drop(state);
     }
     if !sleeping {
+        let state = app.state::<AppState>();
+        state.blank_accounts.lock().unwrap().remove(&id);
+        drop(state);
         // Awake accounts stay alive as watchers for badges/approval.
         ensure_watchers(&app);
     }
@@ -1789,8 +1902,8 @@ fn video_fullscreen(
               });
               var v = videos[0];
               if (!v) {
-                location.assign('/__z-deck-toast/' + encodeURIComponent(
-                  'Tidak ada video di halaman ini. Buka video hasil generate dulu, lalu tekan layar penuh.'));
+                (function(m){var f=document.createElement('iframe');f.style.display='none';f.src='/__z-deck-toast/'+encodeURIComponent(m);document.documentElement.appendChild(f);setTimeout(function(){f.remove();},1000);})(
+                  'Tidak ada video di halaman ini. Buka video hasil generate dulu, lalu tekan layar penuh.');
                 return;
               }
               try {
@@ -1803,8 +1916,8 @@ fn video_fullscreen(
                 }
                 throw new Error('no fullscreen');
               } catch (e) {
-                location.assign('/__z-deck-toast/' + encodeURIComponent(
-                  'Video ini tidak bisa layar penuh dari tombol Z Deck. Coba tombol layar penuh di videonya sendiri.'));
+                (function(m){var f=document.createElement('iframe');f.style.display='none';f.src='/__z-deck-toast/'+encodeURIComponent(m);document.documentElement.appendChild(f);setTimeout(function(){f.remove();},1000);})(
+                  'Video ini tidak bisa layar penuh dari tombol Z Deck. Coba tombol layar penuh di videonya sendiri.');
               }
             })();"#,
         )
@@ -1929,7 +2042,13 @@ pub fn run() {
                     width: 1280.0,
                     height: 800.0 - TOPBAR_H,
                 }),
-                bounds_hidden: Mutex::new(false),
+                layout: Mutex::new(Layout {
+                    sidebar_open: false,
+                    settings_open: false,
+                    viewport_w: 1280.0,
+                    viewport_h: 800.0,
+                }),
+                blank_accounts: Mutex::new(HashSet::new()),
                 approval_signals: Mutex::new(HashMap::new()),
                 pending_download_names: Mutex::new(HashMap::new()),
             });
@@ -1937,7 +2056,7 @@ pub fn run() {
             let window = WindowBuilder::new(app, "main")
                 .title("Z Deck")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0)
+                .min_inner_size(760.0, 540.0)
                 .build()?;
             // Account webviews are placed in window-frame
             // coordinates (titlebar included); seed the default
@@ -1947,7 +2066,7 @@ pub fn run() {
             {
                 let state = app.state::<AppState>();
                 let mut bounds = state.bounds.lock().unwrap();
-                bounds.y = TOPBAR_H + frame_top_offset(&window);
+                *bounds = compute_bounds(1280.0, 800.0, false, frame_top_offset(&window));
             }
 
             // Shell webview: no proxy on macOS/Linux (each account
@@ -1971,6 +2090,10 @@ pub fn run() {
                             | tauri::WindowEvent::ScaleFactorChanged { .. }
                     ) {
                         fit_shell(&app_handle, &window_clone);
+                        // Account rect follows the window immediately;
+                        // the shell's refit report then refines the
+                        // viewport numbers.
+                        refresh_visibility(&app_handle);
                     }
                 });
             }
@@ -1999,7 +2122,7 @@ pub fn run() {
             rename_account,
             remove_account,
             switch_account,
-            set_bounds,
+            set_layout,
             reload_account,
             set_sleeping,
             set_route_direct,
@@ -2040,20 +2163,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounds_never_cover_chrome_or_leave_window() {
-        let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0, 0.0);
-        assert_eq!(b.x, 0.0);
-        assert_eq!(b.y, TOPBAR_H);
-        assert_eq!(b.x + b.width, 1280.0);
-        assert_eq!(b.y + b.height, 800.0);
-        // Sidebar-open rect passes through unchanged.
-        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0, 0.0);
-        assert_eq!((b.x, b.y, b.width, b.height), (280.0, 52.0, 1000.0, 748.0));
-        // macOS titlebar offset: shell rect y=52 must land at frame
-        // y=52+28, clear of the topbar, bottom flush with the frame.
-        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0, 28.0);
-        assert_eq!((b.x, b.y, b.width, b.height), (280.0, 80.0, 1000.0, 748.0));
+    fn bounds_follow_layout_and_viewport() {
+        // Drawer closed, macOS titlebar offset: full width below
+        // the topbar, bottom flush with the frame (800 + 28).
+        let b = compute_bounds(1280.0, 800.0, false, 28.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (0.0, 80.0, 1280.0, 748.0));
         assert_eq!(b.y + b.height, 828.0);
+        // Drawer open: starts exactly at the sidebar's right edge.
+        let b = compute_bounds(1280.0, 800.0, true, 28.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (280.0, 80.0, 1000.0, 748.0));
+        // Narrow window: sidebar shrinks with the viewport
+        // (min(280px, 38vw) in styles.css), content keeps the rest.
+        let b = compute_bounds(700.0, 540.0, true, 28.0);
+        assert_eq!(b.x, 266.0);
+        assert_eq!(b.x + b.width, 700.0);
+        assert_eq!(b.height, 488.0);
+        // No titlebar offset off macOS.
+        let b = compute_bounds(1280.0, 800.0, false, 0.0);
+        assert_eq!(b.y, TOPBAR_H);
     }
 
     #[test]

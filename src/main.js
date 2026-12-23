@@ -98,16 +98,14 @@ async function call(command, args) {
 }
 
 function reportBounds() {
-  if (settingsOpen) {
-    invoke("set_bounds", { x: 0, y: 0, width: 0, height: 0 }).catch(() => {});
-    return;
-  }
-  const rect = $("content").getBoundingClientRect();
-  invoke("set_bounds", {
-    x: rect.x,
-    y: rect.y,
-    width: rect.width,
-    height: rect.height,
+  // Report layout state only; Rust computes the native account
+  // view's rect from it, so the page can never paint over the
+  // sidebar/topbar or keep a stale size after a window resize.
+  invoke("set_layout", {
+    sidebarOpen,
+    settingsOpen,
+    viewportW: window.innerWidth,
+    viewportH: window.innerHeight,
   }).catch(() => {});
 }
 
@@ -282,6 +280,18 @@ function renderPlaceholder(active) {
           ? `VPN terhubung. IP keluar: ${result.exitIp}.`
           : "Masih belum bisa dibuktikan lewat VPN.");
         state = await invoke("get_state");
+      } catch (_) { /* toast already shown */ }
+      render(); reportBounds();
+    }, true);
+  } else if (active.blank) {
+    add("h2", "Halaman Muse belum tampil");
+    add("p", `Halaman ${active.name} masih kosong setelah dimuat ulang ` +
+      "beberapa kali. Coba muat ulang — login-nya tetap di dalam " +
+      "Z Deck, tidak dilempar ke browser luar.");
+    addButton("Muat ulang halaman Muse", async (event) => {
+      event.target.disabled = true;
+      try {
+        state = await call("reload_account", { id: active.id });
       } catch (_) { /* toast already shown */ }
       render(); reportBounds();
     }, true);
@@ -684,13 +694,18 @@ async function checkForUpdates(manual) {
 async function addAccount() {
   const name = `Akun ${state.accounts.length + 1}`;
   state = await call("add_account", { name });
+  // Langsung ke halaman Muse asli akun baru buat login, di dalam
+  // aplikasi — bukan panel pengaturan, bukan browser luar. Nama
+  // dan VPN diatur belakangan lewat hamburger → Pengaturan.
+  settingsOpen = false;
+  $("settings").hidden = true;
+  sidebarOpen = false;
+  $("sidebar").hidden = true;
   render();
-  // Panel pengaturan dulu buat nama/VPN; tutup panel, halaman Muse
-  // asli akun baru tampil buat login.
-  setSettingsOpen(true);
-  const firstInput = document.querySelector(
-    `#settings-accounts [data-account-id="${state.activeId}"] input[type="text"]`);
-  if (firstInput) firstInput.select();
+  reportBounds();
+  requestAnimationFrame(reportBounds);
+  toast("Akun baru dibuat. Login Gmail di halaman Muse ini — " +
+    "tetap di dalam Z Deck. Nama/VPN diatur lewat hamburger → Pengaturan.");
 }
 
 $("hamburger").addEventListener("click", () => setSidebarOpen(!sidebarOpen));

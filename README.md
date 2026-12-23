@@ -56,10 +56,11 @@ komputermu.
 
 ## Cara tambah akun + login Gmail
 
-1. Klik **+ Tambah akun**. Panel Pengaturan (satu panel buat semua akun)
-   kebuka; ganti namanya biar gampang dikenali (mis. "Akun utama",
-   "Akun Belanda"), atur VPN-nya kalau mau, lalu **Tutup**.
-2. Halaman Muse asli akun itu tampil buat login. Login seperti biasa —
+1. Klik **+ Tambah akun**. Halaman Muse asli akun baru langsung
+   tampil di dalam aplikasi buat login — tidak dilempar ke browser
+   luar. Nama dan VPN diatur belakangan lewat hamburger →
+   **Pengaturan** (satu panel buat semua akun).
+2. Login seperti biasa —
    pakai tombol login Gmail/Facebook/Apple/Microsoft. Jendela login
    (popup) tetap di dalam aplikasi, dengan profil dan rute akun yang
    sama. Sesudah login, halaman Muse aslinya langsung yang dipakai.

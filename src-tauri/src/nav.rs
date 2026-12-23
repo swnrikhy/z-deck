@@ -14,10 +14,14 @@
 //!    `connect.facebook.net`) — denied silently. They must never
 //!    become a system-browser tab; that was the "tab pixel kebuka
 //!    sendiri" bug class.
-//! 3. **Everything else** — plain http/https links open in the system
-//!    browser and the account page stays where it is. Non-http(s)
-//!    schemes (`file:`, `javascript:`, custom protocol handlers) are
-//!    refused outright so a hostile page cannot launch arbitrary apps.
+//! 3. **Everything else** — a plain http/https *navigation* (redirect,
+//!    subframe/embed load, sign-in provider we did not list) stays
+//!    in-app and is never handed to the system browser: owner report
+//!    2026-12-23, adding an account threw muse.ai open in the outside
+//!    browser. Only a deliberate external *link click* (signalled by
+//!    the init script) opens the system browser. Non-http(s) schemes
+//!    (`file:`, `javascript:`, custom protocol handlers) are refused
+//!    outright so a hostile page cannot launch arbitrary apps.
 
 use tauri::Url;
 
@@ -33,6 +37,10 @@ pub const APPROVAL_PREFIX: &str = "/__z-deck-approval/";
 pub const DOWNLOAD_NAME_PREFIX: &str = "/__z-deck-download-name/";
 /// Toast signal (e.g. fullscreen button found no video).
 pub const TOAST_PREFIX: &str = "/__z-deck-toast/";
+/// Blank-page signal from the approval poll: payload "1" = page is
+/// still empty after its self-heal reloads (show the shell
+/// placeholder instead of a white void), "0" = content appeared.
+pub const BLANK_PREFIX: &str = "/__z-deck-blank/";
 
 /// Hosts allowed inside an account webview (plus their subdomains):
 /// Muse, Google sign-in + assets, Facebook, Apple, Microsoft, Meta.
@@ -71,16 +79,22 @@ pub fn is_tracking_url(url: &Url) -> bool {
 }
 
 /// May this URL load inside the account webview?
+///
+/// Any http/https navigation may: sign-in flows redirect through
+/// provider hosts we cannot enumerate (Google country domains,
+/// `idmsa.apple.com`, `login.live.com`, captcha/challenge hosts),
+/// and muse.ai embeds subframes from other hosts. Denying those
+/// used to hand them to the system browser, which is exactly the
+/// "klik tambah akun kelempar ke browser" bug. Deliberate external
+/// link *clicks* still open the system browser, via the init
+/// script's signal (see `external_target` / `parse_signal`), and
+/// tracking hosts are still denied silently.
 pub fn navigation_allowed(url: &Url) -> bool {
     match url.scheme() {
         // In-page constructs the app itself relies on.
-        "about" | "data" | "blob" => return true,
-        "https" => {}
-        _ => return false,
-    }
-    match url.host_str() {
-        Some(host) => is_in_app_host(host),
-        None => false,
+        "about" | "data" | "blob" => true,
+        "http" | "https" => !is_tracking_url(url),
+        _ => false,
     }
 }
 
@@ -174,7 +188,13 @@ pub fn init_script() -> &'static str {
     } catch (e) { return null; }
   }
   function signal(href) {
-    location.assign('/__z-deck-external/' + encodeURIComponent(href));
+    // Hidden iframe, never location.assign: signalling must not
+    // disturb the account page's own navigation.
+    var frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    frame.src = '/__z-deck-external/' + encodeURIComponent(href);
+    (document.documentElement || document.body).appendChild(frame);
+    setTimeout(function () { frame.remove(); }, 1000);
   }
   document.addEventListener('click', function (event) {
     if (event.defaultPrevented || event.button !== 0) return;
@@ -259,13 +279,36 @@ mod tests {
     }
 
     #[test]
-    fn lookalike_hosts_do_not_match() {
+    fn lookalike_hosts_are_not_in_app_hosts() {
+        // They may still *navigate* in-app (redirects/embeds stay
+        // inside, never thrown to the system browser), but they are
+        // not trusted in-app hosts, so a deliberate click on one is
+        // treated as an external link.
         for raw in [
             "https://muse.ai.evil.com/",
             "https://notmuse.ai/",
             "https://google.com.evil.com/",
         ] {
-            assert!(!navigation_allowed(&url(raw)), "{raw}");
+            let u = url(raw);
+            assert!(!is_in_app_host(u.host_str().unwrap()), "{raw}");
+            assert!(navigation_allowed(&u), "{raw}");
+            assert_eq!(external_target(&u), Some(raw.to_string()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn unlisted_signin_and_embed_hosts_stay_in_app() {
+        // Provider/challenge hosts a login flow can redirect through;
+        // none of these may be handed to the system browser by a
+        // plain navigation.
+        for raw in [
+            "https://accounts.google.co.id/signin",
+            "https://idmsa.apple.com/appleauth/auth/signin",
+            "https://login.live.com/oauth20_authorize.srf",
+            "https://challenges.cloudflare.com/turnstile",
+            "https://www.youtube.com/embed/abc",
+        ] {
+            assert!(navigation_allowed(&url(raw)), "{raw}");
         }
     }
 
@@ -290,7 +333,9 @@ mod tests {
             external_target(&url("https://example.com/artikel?x=1")),
             Some("https://example.com/artikel?x=1".to_string())
         );
-        assert!(!navigation_allowed(&url("https://example.com/")));
+        // A plain navigation to it stays in-app; only the click
+        // signal above opens the system browser.
+        assert!(navigation_allowed(&url("https://example.com/")));
     }
 
     #[test]

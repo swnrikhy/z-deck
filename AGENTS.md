@@ -71,13 +71,20 @@ feature** — do not add one, and no group-chat button in the sidebar.
   `data_directory` on Linux. Shell webview is proxy-free on
   macOS/Linux. Windows is not a target yet (per-account proxies vs
   WebView2 shared-environment rules are unresolved there).
-- **Navigation:** in-app hosts are muse.ai + Google/Facebook/
-  Apple/Microsoft/Meta sign-in and asset hosts (`nav.rs`) — never
-  sacrifice a login domain. Pixel hosts (`fbthirdpartypixel.com`,
-  `connect.facebook.net`) are denied silently and must never open
-  the system browser. Other http/https opens the system browser;
-  other schemes are refused. Auth popups reuse the account's profile
-  + forwarder.
+- **Navigation:** plain http/https navigations (login redirects
+  through unlisted provider hosts, embeds/subframes) stay in-app
+  and are NEVER handed to the system browser (owner report
+  2026-12-23: klik tambah akun kelempar ke browser). Only a
+  deliberate external link *click*, signalled by the init script
+  through a hidden iframe, opens the system browser. Pixel hosts
+  (`fbthirdpartypixel.com`, `connect.facebook.net`) are denied
+  silently. Other schemes are refused. Every http/https popup
+  opens in-app reusing the account's profile + forwarder.
+  Signalling (external/approval/blank/download-name/toast) always
+  goes through a hidden iframe, never `location.assign`, so it
+  cannot disturb the account page's own load. Adding an account
+  lands straight on the new account's muse.ai login page in-app,
+  not on the settings panel.
 - **Secrets:** sanitized `.conf` only in `app_data_dir/vault/<id>.conf`
   (0600 unix), runtime wireproxy configs 0600 and deleted on stop.
   Private keys / `.conf` contents never reach the frontend, logs, or
@@ -89,22 +96,31 @@ feature** — do not add one, and no group-chat button in the sidebar.
 - **wireproxy** binary never enters git; version + SHA-256 pinned in
   `scripts/fetch-wireproxy.mjs` (v1.1.3). Bumping means updating
   checksums from the official release.
-- **Bounds:** account-view rect is clamped in Rust (`clamp_bounds`)
-  below the topbar (52px); the sidebar is a drawer and the
-  frontend-reported content rect already excludes it while open,
-  so x may be 0. Frontend reports 0x0 while settings covers the
-  content area. Keep CSS and Rust constants in sync. The native
+- **Bounds:** the frontend reports layout state only (drawer/
+  settings open + shell viewport size, `set_layout`); Rust
+  computes the account-view rect (`compute_bounds`: x = sidebar
+  width `min(280px, 38vw)` while the drawer is open else 0,
+  y = topbar 52px + titlebar offset, width/height fill the rest
+  of the viewport) and recomputes it on every window resize, so
+  the layout is responsive by construction. Never trust a
+  frontend-reported raw rect again: a stale/mis-scaled rect
+  painted the native page over the sidebar/topbar and clicks
+  meant for "+ Tambah akun" landed on the page underneath. Keep
+  the CSS sidebar width and `sidebar_width()` in sync. The native
   view paints for the active, awake, route-proven account; other
   awake accounts stay alive hidden as watchers. **macOS titlebar
-  offset (owner screenshot 2026-12-23, build-24):** the shell
-  viewport starts below the window titlebar but native account
-  webviews are positioned from the top of the whole window frame,
-  so Rust adds the titlebar height (outer − inner window height,
-  `frame_top_offset`) to the reported y — without it the account
-  page paints over the topbar's lower half and cuts off the
-  reload/fullscreen/VPN-status controls. A shown account sitting
-  on `about:blank` is navigated home, and the 4s poll reloads a
-  settled-but-empty page at most 3 times (white-void self-heal).
+  offset (owner screenshots 2026-12-23, build-24 and build-26):**
+  the shell viewport starts below the window titlebar but native
+  account webviews are positioned from the top of the whole
+  window frame, and outer − inner can report 0, so
+  `frame_top_offset` never goes below the standard 28px titlebar
+  — without it the account page paints over the topbar's lower
+  half and cuts off the reload/fullscreen/VPN-status controls.
+  A shown account sitting on `about:blank` is navigated home;
+  the 4s poll reloads a settled-but-empty page at most 3 times,
+  then signals blank (`/__z-deck-blank/1`) so Rust hides the
+  white page and the shell placeholder offers a reload button
+  (reload goes home when the page is off muse.ai).
 - **Tunnel death:** wireproxy process exit blocks that account
   immediately (monitor loop). `/readyz` pong staleness is not a
   death signal after connect (ICMP rate-limiting false alarms);
