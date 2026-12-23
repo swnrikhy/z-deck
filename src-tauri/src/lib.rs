@@ -982,11 +982,12 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
             DownloadEvent::Requested { url, destination } => {
                 let pending = {
                     let state = app_download.state::<AppState>();
-                    state
+                    let value = state
                         .pending_download_names
                         .lock()
                         .unwrap()
-                        .remove(&download_account_id)
+                        .remove(&download_account_id);
+                    value
                 };
                 let fallback = url
                     .path_segments()
