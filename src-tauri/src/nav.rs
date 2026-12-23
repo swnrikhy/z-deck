@@ -24,6 +24,15 @@ use tauri::Url;
 /// Path prefix the init script navigates to; intercepted in
 /// `on_navigation` and never actually loaded.
 pub const SIGNAL_PREFIX: &str = "/__z-deck-external/";
+/// Approval/badge signal from the poll script (lib.rs): payload is
+/// the percent-encoded detector signature, or "none".
+pub const APPROVAL_PREFIX: &str = "/__z-deck-approval/";
+/// Download filename signal from the init script, sent through a
+/// hidden iframe just before a download-attribute click proceeds,
+/// so blob: downloads keep their real filename.
+pub const DOWNLOAD_NAME_PREFIX: &str = "/__z-deck-download-name/";
+/// Toast signal (e.g. fullscreen button found no video).
+pub const TOAST_PREFIX: &str = "/__z-deck-toast/";
 
 /// Hosts allowed inside an account webview (plus their subdomains):
 /// Muse, Google sign-in + assets, Facebook, Apple, Microsoft, Meta.
@@ -95,6 +104,15 @@ pub fn is_signal(url: &Url) -> bool {
     url.path().starts_with(SIGNAL_PREFIX)
 }
 
+/// Percent-encoded payload of a signal path with the given prefix.
+pub fn signal_payload(url: &Url, prefix: &str) -> Option<String> {
+    let encoded = url.path().strip_prefix(prefix)?;
+    if encoded.len() > 4096 {
+        return None;
+    }
+    percent_decode(encoded)
+}
+
 /// Parse the signal navigation back into the external URL to open.
 /// Returns None for non-signal URLs and for targets that fail
 /// validation (the navigation is still denied by the caller).
@@ -163,7 +181,39 @@ pub fn init_script() -> &'static str {
     var node = event.target;
     while (node && node.tagName !== 'A') node = node.parentElement;
     if (!node || !node.href) return;
-    if (node.hasAttribute('download')) return;
+    if (node.hasAttribute('download')) {
+      // Blob/data downloads: tell the shell the intended filename
+      // through a hidden iframe signal, then let the download
+      // proceed a beat later so the name is recorded first. The
+      // download itself is the page's own; we only delay the click.
+      if (node.__zDeckDownloadPass) return;
+      var name = node.getAttribute('download') || '';
+      if (!name) {
+        try {
+          var parts = new URL(node.href, location.href).pathname.split('/');
+          name = decodeURIComponent(parts[parts.length - 1] || '');
+        } catch (e) { name = ''; }
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      var frame = document.createElement('iframe');
+      frame.style.display = 'none';
+      frame.src = '/__z-deck-download-name/' +
+        encodeURIComponent(name || 'unduhan');
+      document.documentElement.appendChild(frame);
+      var href = node.href;
+      setTimeout(function () {
+        frame.remove();
+        var a = document.createElement('a');
+        a.href = href;
+        a.download = name;
+        a.__zDeckDownloadPass = true;
+        document.documentElement.appendChild(a);
+        a.click();
+        a.remove();
+      }, 250);
+      return;
+    }
     var href = isExternal(node.href);
     if (!href) return;
     event.preventDefault();
@@ -271,6 +321,21 @@ mod tests {
         let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{encoded}"));
         assert!(is_signal(&signal));
         assert_eq!(parse_signal(&signal), Some(target.to_string()));
+    }
+
+    #[test]
+    fn approval_and_download_signals_parse() {
+        let u = url("https://muse.ai/__z-deck-approval/A%7Capprove%7Cctx");
+        assert_eq!(
+            signal_payload(&u, APPROVAL_PREFIX).as_deref(),
+            Some("A|approve|ctx")
+        );
+        let u = url("https://muse.ai/__z-deck-download-name/gambar%20saya.png");
+        assert_eq!(
+            signal_payload(&u, DOWNLOAD_NAME_PREFIX).as_deref(),
+            Some("gambar saya.png")
+        );
+        assert_eq!(signal_payload(&u, APPROVAL_PREFIX), None);
     }
 
     #[test]

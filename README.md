@@ -9,11 +9,23 @@ Yang tampil di dalam aplikasi adalah **halaman Muse asli** akun yang
 dibuka — bukan chat buatan ulang. Tidak ada fitur chat grup dan tidak
 ada navigasi bawah. Sengaja.
 
-Pengaturannya **satu panel terpusat** dengan konsep Muse Deck: di
-sidebar ada **Jalur internet** akun aktif (status VPN, IP keluar, impor
-file .conf, Tes kebocoran) dan menu **Privasi, Diagnostik, Pembaruan,
-Ulangi tour**. Bedanya dari Android: di Mac **VPN tetap per akun**,
-jadi Jalur internet itu milik akun yang sedang dibuka.
+Tampilannya sama kayak versi Android: **bar atas gelap** (hamburger,
+nama akun aktif, tombol muat ulang + layar penuh video, status VPN di
+kanan), hamburger membuka sidebar buat gonta-ganti akun. Pengaturannya
+**satu panel terpusat** dengan konsep Muse Deck: di sidebar ada
+**Jalur internet** akun aktif (status VPN, IP keluar, impor file .conf)
+dan menu **Privasi, Tes kebocoran, Bahasa, Pembaruan, Diagnostik,
+Unduhan, Notifikasi, Ulangi tour**. Bedanya dari Android: di Mac
+**VPN tetap per akun**, jadi Jalur internet itu milik akun yang sedang
+dibuka.
+
+Fitur lain: **notifikasi approval** (Mac bunyi kalau kartu approval
+muncul, termasuk di akun lain yang tidak tidur), **badge angka** di
+sidebar kalau akun lain ada balasan/approval menunggu, **cek update
+otomatis**, ingat akun terakhir dibuka, mode gelap/terang mengikuti
+sistem, tombol layar penuh video mengikuti bentuk videonya (vertikal
+tetap tegak), dan unduhan dari halaman Muse — termasuk gambar/video
+link blob — masuk **folder Unduhan (Downloads)** Mac.
 
 ## Cara build (di GitHub Actions, tanpa npm di komputermu)
 

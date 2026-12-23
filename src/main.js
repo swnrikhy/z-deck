@@ -6,8 +6,16 @@
 // accounts without re-login; each account keeps its isolated
 // profile and its own VPN route on macOS. Settings follow the
 // Muse Deck concept where it makes sense on Mac (Jalur internet,
-// Tes kebocoran, Privasi, Diagnostik, Pembaruan, Ulangi tour),
-// with one central panel holding every account.
+// Privasi, Tes kebocoran, Bahasa, Pembaruan, Diagnostik, Unduhan,
+// Notifikasi, Ulangi tour), with one central panel holding every
+// account. Appearance matches the approved Android layout: dark
+// top bar (hamburger, active account name, VPN status at right),
+// hamburger opens the account sidebar, no bottom navigation.
+// Android extras ported 2026-12-23: approval notifications,
+// sidebar number badges, automatic update check, remember last
+// account (persisted active id), reload + video-fullscreen buttons
+// in the top bar, dark/light follows the system, downloads land in
+// the Mac Downloads folder including blob: links.
 "use strict";
 
 const invoke = window.__TAURI__.core.invoke;
@@ -21,8 +29,33 @@ const STATUS_TEXT = {
   sleeping: "Tidur",
 };
 
-let state = { accounts: [], activeId: null };
+let state = { accounts: [], activeId: null, approvalNotify: true, build: 0 };
 let settingsOpen = false;
+let sidebarOpen = false;
+let language = localStorage.getItem("zdeck-language") || "id";
+let updateInfo = null;
+
+const I18N = {
+  id: { switchAccount: "Ganti akun", addAccount: "+ Tambah akun",
+    internetRoute: "Jalur internet", importManageVpn: "Impor file .conf / Kelola VPN",
+    settings: "Pengaturan", privacy: "Privasi", leakTest: "Tes kebocoran",
+    language: "Bahasa", updates: "Pembaruan", diagnostics: "Diagnostik",
+    downloads: "Unduhan", notifications: "Notifikasi", tour: "Ulangi tour",
+    close: "Tutup", noAccount: "Belum ada akun" },
+  en: { switchAccount: "Switch account", addAccount: "+ Add account",
+    internetRoute: "Internet route", importManageVpn: "Import .conf / Manage VPN",
+    settings: "Settings", privacy: "Privacy", leakTest: "Leak test",
+    language: "Language", updates: "Updates", diagnostics: "Diagnostics",
+    downloads: "Downloads", notifications: "Notifications", tour: "Replay tour",
+    close: "Close", noAccount: "No account yet" },
+};
+function t(key) { return (I18N[language] || I18N.id)[key] || key; }
+function applyLanguage() {
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.documentElement.lang = language;
+}
 let settingsSection = null;
 let prevStatus = new Map();
 let toastTimer = null;
@@ -120,7 +153,15 @@ function render() {
     sub.append(dot, subText);
     meta.append(name, sub);
     item.append(avatar, meta);
+    if (account.badge > 0 && account.id !== state.activeId) {
+      const badge = document.createElement("span");
+      badge.className = "count-badge";
+      badge.textContent = String(account.badge);
+      badge.title = "Ada balasan/approval menunggu di akun ini";
+      item.appendChild(badge);
+    }
     item.addEventListener("click", async () => {
+      setSidebarOpen(false);
       if (account.id !== state.activeId) {
         state = await call("switch_account", { id: account.id });
         render();
@@ -131,20 +172,29 @@ function render() {
   }
 
   const active = activeAccount();
-  $("active-name").textContent = active ? active.name : "Belum ada akun";
-  const badge = $("active-badge");
-  if (active) {
-    badge.hidden = false;
-    badge.textContent = routeBadge(active);
-    badge.className = "badge"
-      + (active.routeMode !== "wireguard" ? " direct" : "")
-      + (active.status === "blocked" ? " blocked" : "");
-    $("active-status").textContent = STATUS_TEXT[active.status] || "";
+  $("active-name").textContent = active ? active.name : t("noAccount");
+  const statusEl = $("active-status");
+  if (!active) {
+    statusEl.textContent = "";
+    statusEl.className = "vpn-status idle";
+  } else if (active.status === "connected") {
+    statusEl.textContent = "● VPN terhubung";
+    statusEl.className = "vpn-status";
+  } else if (active.status === "direct") {
+    statusEl.textContent = "● Langsung";
+    statusEl.className = "vpn-status";
+  } else if (active.status === "connecting") {
+    statusEl.textContent = "● VPN menyambung…";
+    statusEl.className = "vpn-status warn";
+  } else if (active.sleeping) {
+    statusEl.textContent = "● Tidur";
+    statusEl.className = "vpn-status warn";
   } else {
-    badge.hidden = true;
-    $("active-status").textContent = "";
+    statusEl.textContent = "● Terblokir";
+    statusEl.className = "vpn-status bad";
   }
   $("reload").disabled = !active || active.sleeping;
+  $("fullscreen").disabled = !active || active.sleeping;
   $("leak-test").disabled = !active || active.sleeping;
 
   // Jalur internet (akun aktif; di Mac VPN tetap per akun).
@@ -283,14 +333,94 @@ function renderSettingsInfo() {
         `${account.name}: ${statusLine(account)} Rute: ${routeBadge(account)}.`));
     }
     wrap.appendChild(box);
+  } else if (settingsSection === "language") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, t("language")));
+    box.appendChild(el("p", "hint",
+      "Bahasa tampilan Z Deck (menu dan sidebar). Isi halaman Muse " +
+      "mengikuti pengaturan akun Muse masing-masing."));
+    const row = el("span", "field-row");
+    for (const [value, label] of [["id", "Bahasa Indonesia"], ["en", "English"]]) {
+      const btn = el("button", language === value ? "primary" : null, label);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        language = value;
+        localStorage.setItem("zdeck-language", value);
+        applyLanguage(); render(); renderSettings();
+      });
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+    wrap.appendChild(box);
+  } else if (settingsSection === "notifications") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, t("notifications")));
+    box.appendChild(el("p", "hint",
+      `Notifikasi approval: ${state.approvalNotify ? "NYALA" : "MATI"}. ` +
+      "Kalau kartu approval muncul di akun yang lagi dibuka atau akun " +
+      "lain yang tidak tidur, Mac bunyi notifikasi. Akun tidur tidak " +
+      "dicek, dan kalau Z Deck ditutup total notifikasinya ikut mati. " +
+      "Balasan biasa tidak bunyi, cuma badge angka di sidebar."));
+    const btn = el("button", "primary",
+      state.approvalNotify ? "Matikan notifikasi approval" : "Nyalakan notifikasi approval");
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      state = await call("set_approval_notify", { enabled: !state.approvalNotify });
+      render(); renderSettings();
+      toast(state.approvalNotify
+        ? "Notifikasi approval nyala." : "Notifikasi approval mati.");
+    });
+    box.appendChild(btn);
+    wrap.appendChild(box);
+  } else if (settingsSection === "downloads") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, t("downloads")));
+    box.appendChild(el("p", "hint",
+      "File yang diunduh dari halaman Muse — gambar, video, dokumen, " +
+      "termasuk link blob — masuk folder Unduhan Mac biasa (Downloads), " +
+      "bukan folder custom. Nama file yang sudah ada tidak ditimpa."));
+    const btn = el("button", "primary", "Buka folder Unduhan");
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      await call("open_downloads_folder");
+    });
+    box.appendChild(btn);
+    wrap.appendChild(box);
+  } else if (settingsSection === "updates") {
+    const box = el("div", "info-box");
+    box.appendChild(el("strong", null, t("updates")));
+    const line = el("p", "hint", updateInfo
+      ? (updateInfo.updateAvailable
+          ? `Versi baru tersedia: ${updateInfo.latestName} (build ${updateInfo.latestBuild}). Versi terpasang build ${updateInfo.currentBuild || "?"}. Unduh DMG-nya, install menimpa versi lama, data akun dan VPN tetap.`
+          : `Sudah versi terbaru (build ${updateInfo.currentBuild || updateInfo.latestBuild}).`)
+      : "Mengecek pembaruan…");
+    box.appendChild(line);
+    const row = el("span", "field-row");
+    const checkBtn = el("button", null, "Cek lagi");
+    checkBtn.type = "button";
+    checkBtn.addEventListener("click", () => checkForUpdates(true));
+    row.appendChild(checkBtn);
+    if (updateInfo && updateInfo.updateAvailable && updateInfo.url) {
+      const dlBtn = el("button", "primary", "Unduh DMG baru");
+      dlBtn.type = "button";
+      dlBtn.addEventListener("click", async () => {
+        await call("open_update_url", { url: updateInfo.url });
+        toast("Unduhan DMG dibuka di browser.");
+      });
+      row.appendChild(dlBtn);
+    }
+    box.appendChild(row);
+    wrap.appendChild(box);
   } else if (settingsSection === "tour") {
     const box = el("div", "info-box");
     box.appendChild(el("strong", null, "Tour singkat"));
     box.appendChild(el("p", "hint",
-      "1) Tambah akun di sidebar. 2) Login Gmail di halaman Muse asli " +
-      "yang tampil. 3) Ganti akun tinggal klik namanya di sidebar, " +
-      "tidak login ulang. 4) VPN per akun diatur di panel ini: impor " +
-      "file .conf, lalu Tes kebocoran buat membuktikan IP keluarnya."));
+      "1) Tambah akun lewat hamburger di kiri atas. 2) Login Gmail di " +
+      "halaman Muse asli yang tampil. 3) Ganti akun tinggal klik " +
+      "namanya di sidebar, tidak login ulang. 4) VPN per akun diatur " +
+      "di panel ini: impor file .conf, lalu Tes kebocoran buat " +
+      "membuktikan IP keluarnya. 5) Tombol ⛶ di bar atas bikin video " +
+      "layar penuh mengikuti bentuk videonya."));
     wrap.appendChild(box);
   }
 }
@@ -523,6 +653,28 @@ function setSettingsOpen(open, section) {
   reportBounds();
 }
 
+function setSidebarOpen(open) {
+  sidebarOpen = open;
+  $("sidebar").hidden = !open;
+  reportBounds();
+}
+
+async function checkForUpdates(manual) {
+  try {
+    updateInfo = await invoke("check_updates");
+    $("update-dot").hidden = !updateInfo.updateAvailable;
+    if (updateInfo.updateAvailable) {
+      toast(`Pembaruan Z Deck tersedia: ${updateInfo.latestName}. ` +
+        "Buka hamburger → Pembaruan buat unduh DMG barunya.");
+    } else if (manual) {
+      toast("Sudah versi terbaru.");
+    }
+    if (settingsOpen && settingsSection === "updates") renderSettings();
+  } catch (error) {
+    if (manual) toast(`Tidak bisa mengecek pembaruan: ${error}`);
+  }
+}
+
 // ------------------------------------------------------------------- wiring
 
 async function addAccount() {
@@ -537,16 +689,26 @@ async function addAccount() {
   if (firstInput) firstInput.select();
 }
 
+$("hamburger").addEventListener("click", () => setSidebarOpen(!sidebarOpen));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    if (settingsOpen) setSettingsOpen(false);
+    else if (sidebarOpen) setSidebarOpen(false);
+  }
+});
 $("add-account").addEventListener("click", addAccount);
 $("settings-add-account").addEventListener("click", addAccount);
 $("open-settings").addEventListener("click", () => setSettingsOpen(true));
 $("close-settings").addEventListener("click", () => setSettingsOpen(false));
 $("menu-privacy").addEventListener("click", () => setSettingsOpen(true, "privacy"));
 $("menu-diagnostics").addEventListener("click", () => setSettingsOpen(true, "diagnostics"));
+$("menu-language").addEventListener("click", () => setSettingsOpen(true, "language"));
+$("menu-downloads").addEventListener("click", () => setSettingsOpen(true, "downloads"));
+$("menu-notifications").addEventListener("click", () => setSettingsOpen(true, "notifications"));
 $("menu-tour").addEventListener("click", () => setSettingsOpen(true, "tour"));
-$("menu-updates").addEventListener("click", async () => {
-  await call("open_updates");
-  toast("Halaman rilis Z Deck dibuka di browser. Unduh DMG x64 buat Mac Intel.");
+$("menu-updates").addEventListener("click", () => {
+  setSettingsOpen(true, "updates");
+  checkForUpdates(false);
 });
 $("leak-test").addEventListener("click", async (event) => {
   const active = activeAccount();
@@ -568,6 +730,10 @@ $("reload").addEventListener("click", async () => {
     toast("Halaman akun dimuat ulang.");
   }
 });
+$("fullscreen").addEventListener("click", async () => {
+  const active = activeAccount();
+  if (active) await call("video_fullscreen", { id: active.id });
+});
 
 window.addEventListener("resize", reportBounds);
 new ResizeObserver(reportBounds).observe($("content"));
@@ -578,9 +744,16 @@ listen("state-changed", (event) => {
   reportBounds();
 });
 listen("refit-bounds", reportBounds);
+listen("shell-toast", (event) => toast(String(event.payload)));
+listen("approval-alert", (event) => {
+  toast(`Ada approval di ${event.payload}. Buka akun itu buat menyetujui.`);
+});
 
 (async () => {
+  applyLanguage();
   state = await invoke("get_state");
   render();
   reportBounds();
+  // Cek update otomatis, diam saja kalau sudah terbaru/gagal.
+  setTimeout(() => checkForUpdates(false), 5000);
 })();

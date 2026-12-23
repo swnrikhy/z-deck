@@ -7,7 +7,17 @@
 //! never recreated for route changes. That webview shows the
 //! account's REAL muse.ai page as the default surface (owner
 //! correction 2026-12-22, same as Android): no recreated chat, no
-//! group chat, no bottom navigation. Each account has its own isolated browser profile
+//! group chat, no bottom navigation. Appearance matches the
+//! approved Android layout (dark top bar with hamburger, active
+//! account name, VPN status at right; hamburger opens the account
+//! sidebar). Android extras ported 2026-12-23: approval
+//! notifications + sidebar number badges (awake accounts stay alive
+//! hidden as watchers, polled every 4s through a signal navigation
+//! the Rust side intercepts — account pages still get zero IPC),
+//! automatic update check against GitHub releases, reload and
+//! video-fullscreen top-bar buttons (fullscreen follows the
+//! video's own shape via the native player), downloads into the
+//! Mac Downloads folder including blob: links. Each account has its own isolated browser profile
 //! (`profile_identifier` on macOS/Windows, `data_directory` on Linux),
 //! its own SOCKS5 forwarder (`forwarder.rs`), and — in WireGuard
 //! mode — its own wireproxy tunnel (`tunnel.rs`). The webview's
@@ -36,7 +46,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::webview::{NewWindowResponse, WebviewBuilder};
+use tauri::webview::{DownloadEvent, NewWindowResponse, WebviewBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WindowBuilder,
 };
@@ -44,8 +54,22 @@ use tauri::{
 const HOME_URL: &str = "https://muse.ai";
 /// Shell chrome dimensions; account-webview bounds are clamped so a
 /// frontend-reported rect can never cover the sidebar/topbar.
-const SIDEBAR_W: f64 = 240.0;
 const TOPBAR_H: f64 = 52.0;
+/// CI build number (GitHub Actions run number, stamped by
+/// build.rs); the macOS release tag is `build-<run>`, so the
+/// automatic update check compares against that. 0 = local build.
+const BUILD_NUMBER: u64 = {
+    let bytes = env!("Z_DECK_BUILD").as_bytes();
+    let mut n: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] >= b'0' && bytes[i] <= b'9' {
+            n = n * 10 + (bytes[i] - b'0') as u64;
+        }
+        i += 1;
+    }
+    n
+};
 
 // ------------------------------------------------------------------ model
 
@@ -63,10 +87,27 @@ struct Account {
     sleeping: bool,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Persist {
     accounts: Vec<Account>,
+    /// Last opened account, restored on launch.
     active_id: Option<String>,
+    #[serde(default = "default_true")]
+    approval_notify: bool,
+}
+
+impl Default for Persist {
+    fn default() -> Self {
+        Persist {
+            accounts: Vec::new(),
+            active_id: None,
+            approval_notify: true,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -106,6 +147,12 @@ struct AppState {
     /// the content area: the native account view must hide, or it
     /// would paint over the panel.
     bounds_hidden: Mutex<bool>,
+    /// Last approval-detector signature per account ("" = none).
+    /// Drives sidebar badges and one notification per new card.
+    approval_signals: Mutex<HashMap<String, String>>,
+    /// Intended filename for the account's next download, signalled
+    /// by the init script before a blob: download click proceeds.
+    pending_download_names: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -121,6 +168,9 @@ struct AccountView {
     status: String,
     exit_ip: Option<String>,
     error: Option<String>,
+    /// Reply/approval waiting count for the sidebar badge
+    /// (0 for the active or a sleeping account).
+    badge: u32,
 }
 
 #[derive(Clone, Serialize)]
@@ -128,6 +178,18 @@ struct AccountView {
 struct StateView {
     accounts: Vec<AccountView>,
     active_id: Option<String>,
+    approval_notify: bool,
+    build: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfo {
+    current_build: u64,
+    latest_build: u64,
+    latest_name: String,
+    url: Option<String>,
+    update_available: bool,
 }
 
 #[derive(Serialize)]
@@ -259,6 +321,7 @@ fn snapshot(app: &AppHandle) -> StateView {
     let state = app.state::<AppState>();
     let persist = state.persist.lock().unwrap().clone();
     let runtimes = state.runtimes.lock().unwrap();
+    let signals = state.approval_signals.lock().unwrap();
     let accounts = persist
         .accounts
         .iter()
@@ -284,12 +347,21 @@ fn snapshot(app: &AppHandle) -> StateView {
                 status: status.to_string(),
                 exit_ip: runtime.and_then(|r| r.exit_ip.clone()),
                 error: runtime.and_then(|r| r.error.clone()),
+                badge: if account.sleeping
+                    || persist.active_id.as_deref() == Some(account.id.as_str())
+                {
+                    0
+                } else {
+                    badge_count(signals.get(&account.id).map(|s| s.as_str()))
+                },
             }
         })
         .collect();
     StateView {
         accounts,
         active_id: persist.active_id,
+        approval_notify: persist.approval_notify,
+        build: BUILD_NUMBER,
     }
 }
 
@@ -321,9 +393,98 @@ fn open_external(target: &str) {
     }
 }
 
+/// Badge count from a detector signature: approval = 1,
+/// reply marker `R|<n>` = n, none = 0.
+fn badge_count(signature: Option<&str>) -> u32 {
+    match signature {
+        Some(sig) if sig.starts_with("A|") => 1,
+        Some(sig) => sig
+            .strip_prefix("R|")
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(99),
+        None => 0,
+    }
+}
+
+/// macOS notification with sound via osascript (no extra plugin;
+/// the account name is shell-sanitized already, and quotes are
+/// escaped for the AppleScript string).
+fn notify_macos(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body);
+    }
+}
+
+/// Record a detector signature for one account: badge state plus
+/// one sounding notification per newly appeared approval card.
+fn handle_approval_signal(app: &AppHandle, account_id: &str, payload: &str) {
+    let signature = if payload == "none" { "" } else { payload };
+    let (changed, notify) = {
+        let state = app.state::<AppState>();
+        let mut signals = state.approval_signals.lock().unwrap();
+        let old = signals.get(account_id).cloned().unwrap_or_default();
+        if old == signature {
+            (false, false)
+        } else {
+            signals.insert(account_id.to_string(), signature.to_string());
+            let notify = signature.starts_with("A|")
+                && state.persist.lock().unwrap().approval_notify;
+            (true, notify)
+        }
+    };
+    if !changed {
+        return;
+    }
+    if notify {
+        if let Ok(account) = get_account(app, account_id) {
+            notify_macos(
+                &format!("Ada approval di {}", account.name),
+                "Kartu approval muncul. Buka Z Deck buat menyetujui.",
+            );
+            let _ = app.emit("approval-alert", account.name);
+        }
+    }
+    emit_state(app);
+}
+
 /// Shared navigation decision for account views and auth popups.
 /// Returns true when the URL may load in-app.
-fn nav_decision(_app: &AppHandle, _account_id: Option<&str>, url: &Url) -> bool {
+fn nav_decision(app: &AppHandle, account_id: Option<&str>, url: &Url) -> bool {
+    if let Some(payload) = nav::signal_payload(url, nav::APPROVAL_PREFIX) {
+        if let Some(id) = account_id {
+            handle_approval_signal(app, id, &payload);
+        }
+        return false;
+    }
+    if let Some(name) = nav::signal_payload(url, nav::DOWNLOAD_NAME_PREFIX) {
+        if let Some(id) = account_id {
+            let state = app.state::<AppState>();
+            state
+                .pending_download_names
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), name);
+        }
+        return false;
+    }
+    if let Some(message) = nav::signal_payload(url, nav::TOAST_PREFIX) {
+        let _ = app.emit("shell-toast", message);
+        return false;
+    }
     if nav::is_signal(url) {
         if let Some(target) = nav::parse_signal(url) {
             open_external(&target);
@@ -593,6 +754,116 @@ fn monitor_loop(app: AppHandle) {
     });
 }
 
+/// Approval-card detector, same logic as Android: a visible
+/// approve/allow button plus approval wording in the surrounding
+/// card, else an unread/reply marker. Signals Rust through an
+/// intercepted navigation only when the signature changes, so the
+/// page is left alone otherwise. Account pages get no IPC.
+const APPROVAL_POLL_JS: &str = r#"(function () {
+  try {
+    var strong = ['approve','allow once','allow','always allow',
+      'setujui','izinkan sekali','izinkan','selalu izinkan',
+      'ya, izinkan','yes, allow'];
+    var words = ['approval','approve','permission','allow',
+      'persetujuan','setujui','izin','izinkan'];
+    var sig = '';
+    var els = document.querySelectorAll(
+      'button,[role="button"],input[type="button"],input[type="submit"]');
+    for (var i = 0; i < els.length && !sig; i++) {
+      var el = els[i];
+      var r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) continue;
+      var st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      var label = (el.innerText || el.value ||
+        el.getAttribute('aria-label') || '')
+        .trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!label || label.length > 40) continue;
+      if (strong.indexOf(label) < 0) continue;
+      var node = el, ctx = '';
+      for (var d = 0; d < 7 && node; d++) {
+        node = node.parentElement;
+        if (!node) break;
+        var txt = (node.innerText || '').trim()
+          .toLowerCase().replace(/\s+/g, ' ');
+        if (txt.length > 30 && txt.length < 2500) { ctx = txt; break; }
+      }
+      var hasWord = words.some(function (w) { return ctx.indexOf(w) >= 0; });
+      if (hasWord || label === 'allow once' || label === 'izinkan sekali') {
+        sig = 'A|' + label + '|' + ctx.slice(0, 180);
+      }
+    }
+    if (!sig) {
+      var m = (document.title || '').match(/^\((\d+)\)/);
+      if (m) sig = 'R|' + m[1];
+    }
+    if (!sig) {
+      var un = document.querySelectorAll(
+        '[aria-label*="unread" i],[class*="unread" i]');
+      for (var k = 0; k < un.length; k++) {
+        var ur = un[k].getBoundingClientRect();
+        if (ur.width < 4 || ur.height < 4) continue;
+        var n = parseInt((un[k].innerText || '').trim(), 10);
+        sig = 'R|' + (isNaN(n) ? 1 : n);
+        break;
+      }
+    }
+    if (window.__zDeckApprovalSig !== sig) {
+      window.__zDeckApprovalSig = sig;
+      location.assign('/__z-deck-approval/' +
+        encodeURIComponent(sig || 'none'));
+    }
+  } catch (e) {}
+})();"#;
+
+/// Poll awake, route-proven accounts every 4s for approval cards /
+/// waiting replies. Sleeping accounts are not watched; nothing
+/// works once the app is closed — same limits as Android.
+fn approval_poll_loop(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let ids: Vec<String> = {
+            let state = app.state::<AppState>();
+            let persist = state.persist.lock().unwrap();
+            let runtimes = state.runtimes.lock().unwrap();
+            persist
+                .accounts
+                .iter()
+                .filter(|account| {
+                    !account.sleeping
+                        && matches!(
+                            runtimes.get(&account.id).map(|r| &r.status),
+                            Some(Status::Direct) | Some(Status::Connected)
+                        )
+                })
+                .map(|account| account.id.clone())
+                .collect()
+        };
+        for id in ids {
+            if let Some(webview) = app.get_webview(&account_label(&id)) {
+                let _ = webview.eval(APPROVAL_POLL_JS);
+            }
+        }
+    });
+}
+
+/// Keep every awake account's page alive (hidden when not active)
+/// so approval notifications and sidebar badges work for accounts
+/// that are not open, like Android's watcher WebViews.
+fn ensure_watchers(app: &AppHandle) {
+    let accounts = {
+        let state = app.state::<AppState>();
+        let persist = state.persist.lock().unwrap();
+        persist.accounts.clone()
+    };
+    for account in &accounts {
+        if !account.sleeping {
+            let _ = ensure_webview(app, account);
+        }
+    }
+    refresh_visibility(app);
+}
+
 // ----------------------------------------------------------------- webviews
 
 /// Show the REAL muse.ai page of the active, awake, route-proven
@@ -636,6 +907,40 @@ fn refresh_visibility(app: &AppHandle) {
     }
 }
 
+/// Safe download filename: basename only, no separators/control.
+fn sanitize_download_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
+    if cleaned.is_empty() {
+        "unduhan".to_string()
+    } else {
+        cleaned.chars().take(180).collect()
+    }
+}
+
+/// Never overwrite an existing file in Downloads: `name (1).ext`.
+fn unique_download_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.to_string(), String::new()),
+    };
+    for n in 1..1000 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} ({}){ext}", uuid::Uuid::new_v4()))
+}
+
 /// Create the account's native webview once (lazily, on first open).
 /// Route changes never recreate it; only sleep/wake closes and
 /// recreates it, always from the same isolated profile.
@@ -659,6 +964,8 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
     let popup_account = account.clone();
     let app_popup = app.clone();
     let app_nav = app.clone();
+    let app_download = app.clone();
+    let download_account_id = account.id.clone();
     let nav_account_id = account.id.clone();
     let mut builder = WebviewBuilder::new(
         account_label(&account.id),
@@ -667,6 +974,53 @@ fn ensure_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
     .user_agent(user_agent())
     .initialization_script(nav::init_script())
     .zoom_hotkeys_enabled(true)
+    .on_download(move |_webview, event| {
+        // Downloads land in the Mac Downloads folder, blob: links
+        // included; the intended filename was signalled by the
+        // init script just before the click.
+        match event {
+            DownloadEvent::Requested { url, destination } => {
+                let pending = {
+                    let state = app_download.state::<AppState>();
+                    state
+                        .pending_download_names
+                        .lock()
+                        .unwrap()
+                        .remove(&download_account_id)
+                };
+                let fallback = url
+                    .path_segments()
+                    .and_then(|mut parts| parts.next_back())
+                    .filter(|part| !part.is_empty() && part.contains('.'))
+                    .map(|part| part.to_string());
+                let name = sanitize_download_name(
+                    pending.as_deref().or(fallback.as_deref()).unwrap_or("unduhan"),
+                );
+                if let Ok(dir) = app_download.path().download_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    *destination = unique_download_path(&dir, &name);
+                }
+                true
+            }
+            DownloadEvent::Finished { path, success, .. } => {
+                let message = if success {
+                    match path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_string())
+                    {
+                        Some(name) => format!("{name} tersimpan di folder Unduhan."),
+                        None => "Unduhan selesai, tersimpan di folder Unduhan.".to_string(),
+                    }
+                } else {
+                    "Unduhan gagal.".to_string()
+                };
+                let _ = app_download.emit("shell-toast", message);
+                true
+            }
+            _ => true,
+        }
+    })
     .on_navigation(move |url| nav_decision(&app_nav, Some(&nav_account_id), url))
     .on_new_window(move |url, features| {
         // Pixel popups die silently; other external links go to the
@@ -795,7 +1149,9 @@ fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
 /// clear of the sidebar/topbar, so the native account view can never
 /// cover the shell chrome or spill past the window edge.
 fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: f64) -> Bounds {
-    let x = x.clamp(SIDEBAR_W, (inner_w - 50.0).max(SIDEBAR_W));
+    // Sidebar is a drawer: the shell reports a content rect that
+    // already excludes it while open, so x may legitimately be 0.
+    let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
     let y = y.clamp(TOPBAR_H, (inner_h - 50.0).max(TOPBAR_H));
     Bounds {
         x,
@@ -840,7 +1196,7 @@ fn add_account(
         account
     };
     ensure_runtime(&app, &account)?;
-    ensure_webview(&app, &account)?;
+    ensure_watchers(&app);
     // The new account's real muse.ai page is the surface; sign-in
     // happens right there.
     refresh_visibility(&app);
@@ -945,7 +1301,7 @@ fn switch_account(
         save_persist(&state)?;
     }
     ensure_runtime(&app, &account)?;
-    ensure_webview(&app, &account)?;
+    ensure_watchers(&app);
     // Switching accounts lands on that account's real muse.ai page.
     refresh_visibility(&app);
     emit_state(&app);
@@ -1048,6 +1404,10 @@ fn set_sleeping(
         if let Some(webview) = app.get_webview(&account_label(&id)) {
             let _ = webview.close();
         }
+        {
+            let state = app.state::<AppState>();
+            state.approval_signals.lock().unwrap().remove(&id);
+        }
     } else if account.route_mode == "wireguard" {
         spawn_connect(&app, &id);
     } else {
@@ -1063,14 +1423,8 @@ fn set_sleeping(
         drop(state);
     }
     if !sleeping {
-        let is_active = {
-            let state = app.state::<AppState>();
-            let persist = state.persist.lock().unwrap();
-            persist.active_id.as_deref() == Some(id.as_str())
-        };
-        if is_active {
-            ensure_webview(&app, &account)?;
-        }
+        // Awake accounts stay alive as watchers for badges/approval.
+        ensure_watchers(&app);
     }
     refresh_visibility(&app);
     emit_state(&app);
@@ -1302,6 +1656,159 @@ async fn test_ip(
     })
 }
 
+#[tauri::command]
+fn set_approval_notify(
+    app: AppHandle,
+    webview: tauri::Webview,
+    enabled: bool,
+) -> Result<StateView, String> {
+    ensure_shell(&webview)?;
+    {
+        let state = app.state::<AppState>();
+        state.persist.lock().unwrap().approval_notify = enabled;
+        save_persist(&state)?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Top-bar fullscreen button: the largest visible video (playing
+/// first) goes fullscreen through the native player, which follows
+/// the video's own shape — vertical Shorts stay portrait.
+#[tauri::command]
+fn video_fullscreen(
+    app: AppHandle,
+    webview: tauri::Webview,
+    id: String,
+) -> Result<(), String> {
+    ensure_shell(&webview)?;
+    let account = get_account(&app, &id)?;
+    ensure_webview(&app, &account)?;
+    if let Some(view) = app.get_webview(&account_label(&id)) {
+        view.eval(
+            r#"(function () {
+              var videos = Array.prototype.slice.call(
+                document.querySelectorAll('video'));
+              videos = videos.filter(function (v) {
+                var r = v.getBoundingClientRect();
+                return r.width > 40 && r.height > 40;
+              });
+              videos.sort(function (a, b) {
+                var pa = a.paused ? 0 : 1, pb = b.paused ? 0 : 1;
+                if (pa !== pb) return pb - pa;
+                return b.clientWidth * b.clientHeight -
+                  a.clientWidth * a.clientHeight;
+              });
+              var v = videos[0];
+              if (!v) {
+                location.assign('/__z-deck-toast/' + encodeURIComponent(
+                  'Tidak ada video di halaman ini. Buka video hasil generate dulu, lalu tekan layar penuh.'));
+                return;
+              }
+              try {
+                if (v.webkitEnterFullscreen) { v.webkitEnterFullscreen(); return; }
+                var req = v.requestFullscreen || v.webkitRequestFullscreen;
+                if (req) {
+                  var p = req.call(v);
+                  if (p && p.catch) p.catch(function () {});
+                  return;
+                }
+                throw new Error('no fullscreen');
+              } catch (e) {
+                location.assign('/__z-deck-toast/' + encodeURIComponent(
+                  'Video ini tidak bisa layar penuh dari tombol Z Deck. Coba tombol layar penuh di videonya sendiri.'));
+              }
+            })();"#,
+        )
+        .map_err(|e| format!("Tidak bisa layar penuh: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_downloads_folder(app: AppHandle, webview: tauri::Webview) -> Result<(), String> {
+    ensure_shell(&webview)?;
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Folder Unduhan tidak ketemu: {e}"))?;
+    let _ = std::fs::create_dir_all(&dir);
+    tauri_plugin_opener::open_path(&dir, None::<&str>)
+        .map_err(|e| format!("Folder Unduhan tidak bisa dibuka: {e}"))
+}
+
+/// Automatic update check: newest `build-<run>` GitHub release with
+/// a DMG asset vs this build's stamped run number.
+#[tauri::command]
+async fn check_updates(webview: tauri::Webview) -> Result<UpdateInfo, String> {
+    ensure_shell(&webview)?;
+    tauri::async_runtime::spawn_blocking(|| {
+        let response = ureq::get(
+            "https://api.github.com/repos/swnrikhy/z-deck/releases?per_page=30",
+        )
+        .set("User-Agent", "ZDeck/0.1")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| e.to_string())?;
+        let text = response.into_string().map_err(|e| e.to_string())?;
+        let body: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut latest_build = 0u64;
+        let mut latest_name = String::new();
+        let mut url = None;
+        if let Some(releases) = body.as_array() {
+            for release in releases {
+                let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(run) = tag
+                    .strip_prefix("build-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if run <= latest_build {
+                    continue;
+                }
+                if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
+                    for asset in assets {
+                        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name.ends_with(".dmg") {
+                            latest_build = run;
+                            latest_name = name.to_string();
+                            url = asset
+                                .get("browser_download_url")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(UpdateInfo {
+            current_build: BUILD_NUMBER,
+            latest_build,
+            latest_name,
+            url,
+            update_available: latest_build > BUILD_NUMBER && BUILD_NUMBER > 0,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_update_url(webview: tauri::Webview, url: String) -> Result<(), String> {
+    ensure_shell(&webview)?;
+    // Only this repo's release downloads, nothing arbitrary.
+    if !url.starts_with("https://github.com/swnrikhy/z-deck/releases/download/") {
+        return Err("Link pembaruan tidak dikenal.".to_string());
+    }
+    open_external(&url);
+    Ok(())
+}
+
 /// Pembaruan: open the GitHub releases page in the system browser
 /// (owner downloads the DMG for their Mac from there).
 #[tauri::command]
@@ -1329,12 +1836,14 @@ pub fn run() {
                 persist: Mutex::new(persist),
                 runtimes: Mutex::new(HashMap::new()),
                 bounds: Mutex::new(Bounds {
-                    x: SIDEBAR_W,
+                    x: 0.0,
                     y: TOPBAR_H,
-                    width: 1280.0 - SIDEBAR_W,
+                    width: 1280.0,
                     height: 800.0 - TOPBAR_H,
                 }),
                 bounds_hidden: Mutex::new(false),
+                approval_signals: Mutex::new(HashMap::new()),
+                pending_download_names: Mutex::new(HashMap::new()),
             });
 
             let window = WindowBuilder::new(app, "main")
@@ -1370,22 +1879,20 @@ pub fn run() {
 
             // Runtimes for every account; WireGuard tunnels for awake
             // accounts connect in the background (fail-closed until
-            // proven), account webviews stay lazy — only the active
-            // one is created now.
+            // proven). Every awake account's page stays alive hidden
+            // as a watcher (approval notifications + sidebar badges),
+            // the last opened account is the one shown.
             for account in &accounts {
                 let _ = ensure_runtime(app.handle(), account);
                 if !account.sleeping && account.route_mode == "wireguard" && account.has_conf {
                     spawn_connect(app.handle(), &account.id);
                 }
             }
-            if let Some(active) = accounts
-                .iter()
-                .find(|a| Some(&a.id) == active_id.as_ref())
-            {
-                let _ = ensure_webview(app.handle(), active);
-            }
+            let _ = active_id;
+            ensure_watchers(app.handle());
             refresh_visibility(app.handle());
             monitor_loop(app.handle().clone());
+            approval_poll_loop(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1402,6 +1909,11 @@ pub fn run() {
             import_wireguard,
             test_ip,
             open_updates,
+            set_approval_notify,
+            video_fullscreen,
+            open_downloads_folder,
+            check_updates,
+            open_update_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Z Deck")
@@ -1432,13 +1944,31 @@ mod tests {
     #[test]
     fn bounds_never_cover_chrome_or_leave_window() {
         let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0);
-        assert_eq!(b.x, SIDEBAR_W);
+        assert_eq!(b.x, 0.0);
         assert_eq!(b.y, TOPBAR_H);
         assert_eq!(b.x + b.width, 1280.0);
         assert_eq!(b.y + b.height, 800.0);
-        // A correct rect passes through unchanged.
-        let b = clamp_bounds(240.0, 52.0, 1040.0, 748.0, 1280.0, 800.0);
-        assert_eq!((b.x, b.y, b.width, b.height), (240.0, 52.0, 1040.0, 748.0));
+        // Sidebar-open rect passes through unchanged.
+        let b = clamp_bounds(280.0, 52.0, 1000.0, 748.0, 1280.0, 800.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (280.0, 52.0, 1000.0, 748.0));
+    }
+
+    #[test]
+    fn badge_counts_from_signatures() {
+        assert_eq!(badge_count(None), 0);
+        assert_eq!(badge_count(Some("")), 0);
+        assert_eq!(badge_count(Some("A|approve|ctx")), 1);
+        assert_eq!(badge_count(Some("R|3")), 3);
+        assert_eq!(badge_count(Some("R|500")), 99);
+        assert_eq!(badge_count(Some("junk")), 0);
+    }
+
+    #[test]
+    fn download_names_are_safe() {
+        assert_eq!(sanitize_download_name("gambar.png"), "gambar.png");
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name(""), "unduhan");
+        assert_eq!(sanitize_download_name(".hidden"), "hidden");
     }
 
     #[test]

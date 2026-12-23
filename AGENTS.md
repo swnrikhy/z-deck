@@ -13,14 +13,39 @@ feature** — do not add one, and no group-chat button in the sidebar.
   account's real muse.ai page fills the content area. Sidebar
   switches accounts without re-login. No recreated chat, no group
   chat, no group-chat button, no bottom navigation.
+- **Appearance matches the approved Android layout** (owner
+  decision 2026-12-23, "update semua" + "mulai dari tampilannya"):
+  dark top bar full width (hamburger, active account name, reload
+  + video-fullscreen buttons, VPN status at right), hamburger
+  opens the account sidebar drawer (content rect shrinks while
+  open), no bottom navigation. Sidebar/topbar stay dark;
+  settings/placeholder follow system dark/light.
 - **Settings follow the Muse Deck concept where it makes sense on
   Mac** (owner decision 2026-12-22): sidebar carries "Jalur
   internet" for the active account (VPN status, exit IP, import
   .conf / manage VPN, Tes kebocoran), then Pengaturan: Privasi,
-  Diagnostik, Pembaruan, Ulangi tour — every item does real work.
-  Unlike Android, **VPN stays per account on macOS** (per-account
+  Tes kebocoran, Bahasa, Pembaruan, Diagnostik, Unduhan,
+  Notifikasi, Ulangi tour — every item does real work. Unlike
+  Android, **VPN stays per account on macOS** (per-account
   wireproxy + forwarder works there), so Jalur internet is the
   active account's route, not one global tunnel.
+- **Android extras on Mac** (owner approved 2026-12-23): approval
+  notifications (osascript, sound; toggle in Notifikasi) +
+  sidebar number badges — awake accounts stay alive hidden as
+  watchers, polled every 4s by eval-ing the same detector as
+  Android; the detector signals Rust through an intercepted
+  `/__z-deck-approval/` navigation (account pages still get zero
+  IPC). Sleeping accounts are not watched; nothing works once
+  the app is closed. Automatic update check on launch against
+  GitHub `build-<run>` releases (build number stamped from
+  `GITHUB_RUN_NUMBER` in build.rs; local builds stamp 0 and never
+  claim an update). Last opened account restored (persisted
+  active id). Video fullscreen button uses the native player, so
+  orientation follows the video's own shape. Downloads land in
+  the Mac Downloads folder (`on_download`), blob: links included
+  — the init script signals the intended filename through a
+  hidden iframe before the download click proceeds; existing
+  files are never overwritten.
 - **One central settings panel** (owner decision 2026-12-22): all
   accounts are configured in a single panel (one card per account
   inside it), never separate per-account settings panels.
@@ -65,10 +90,12 @@ feature** — do not add one, and no group-chat button in the sidebar.
   `scripts/fetch-wireproxy.mjs` (v1.1.3). Bumping means updating
   checksums from the official release.
 - **Bounds:** account-view rect is clamped in Rust (`clamp_bounds`)
-  clear of sidebar (240px) / topbar (52px); frontend reports 0x0
-  while settings covers the content area. Keep CSS and Rust
-  constants in sync. The native view paints for the active,
-  awake, route-proven account.
+  below the topbar (52px); the sidebar is a drawer and the
+  frontend-reported content rect already excludes it while open,
+  so x may be 0. Frontend reports 0x0 while settings covers the
+  content area. Keep CSS and Rust constants in sync. The native
+  view paints for the active, awake, route-proven account; other
+  awake accounts stay alive hidden as watchers.
 - **Tunnel death:** wireproxy process exit blocks that account
   immediately (monitor loop). `/readyz` pong staleness is not a
   death signal after connect (ICMP rate-limiting false alarms);

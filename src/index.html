@@ -8,58 +8,60 @@
 </head>
 <body>
   <div id="app">
-    <!-- Sidebar akun: klik akun, halaman Muse asli akun itu yang
-         tampil. Tidak ada tombol grup chat. -->
-    <aside id="sidebar">
-      <div class="brand">
-        <div class="brand-mark">Z</div>
-        <div>
-          <div class="brand-name">Z Deck</div>
-          <div class="brand-sub">Akun Muse</div>
-        </div>
-      </div>
-      <div id="account-list" role="listbox" aria-label="Daftar akun"></div>
-      <button id="add-account" class="add-button" type="button">+ Tambah akun</button>
+    <!-- Bar atas gelap ala Android yang sudah ACC: hamburger,
+         nama akun aktif, status VPN di kanan. Tanpa navigasi bawah. -->
+    <header id="topbar">
+      <button id="hamburger" type="button" title="Daftar akun" aria-label="Daftar akun">☰</button>
+      <span id="active-name">Belum ada akun</span>
+      <span class="topbar-spacer"></span>
+      <button id="reload" class="icon-button" type="button" title="Muat ulang halaman akun aktif" aria-label="Muat ulang">⟳</button>
+      <button id="fullscreen" class="icon-button" type="button" title="Layar penuh video" aria-label="Layar penuh video">⛶</button>
+      <span id="active-status" class="vpn-status"></span>
+    </header>
 
-      <!-- Konsep pengaturan Muse Deck, disesuaikan Mac: VPN tetap
-           per akun, jadi Jalur internet di sini milik akun aktif. -->
-      <div class="sidebar-section">
-        <div class="sidebar-heading">Jalur internet</div>
-        <div id="route-status" class="route-status">Belum ada akun</div>
-        <div id="route-detail" class="sidebar-note"></div>
-        <button id="open-settings" class="menu-button" type="button">Impor file .conf / Kelola VPN</button>
-        <button id="leak-test" class="menu-button" type="button">Tes kebocoran</button>
-      </div>
-
-      <div class="sidebar-section">
-        <div class="sidebar-heading">Pengaturan</div>
-        <button id="menu-privacy" class="menu-button" type="button">Privasi</button>
-        <button id="menu-diagnostics" class="menu-button" type="button">Diagnostik</button>
-        <button id="menu-updates" class="menu-button" type="button">Pembaruan</button>
-        <button id="menu-tour" class="menu-button" type="button">Ulangi tour</button>
-      </div>
-    </aside>
-
-    <main id="main">
-      <header id="topbar">
-        <div class="topbar-title">
-          <span id="active-name">Belum ada akun</span>
-          <span id="active-badge" class="badge" hidden></span>
-          <span id="active-status" class="status-text"></span>
+    <div id="below">
+      <!-- Sidebar gonta-ganti akun, dibuka lewat hamburger.
+           Tidak ada tombol grup chat. -->
+      <aside id="sidebar" hidden>
+        <div class="brand">
+          <div class="brand-mark">Z</div>
+          <div>
+            <div class="brand-name">Z Deck</div>
+            <div class="brand-sub" data-i18n="switchAccount">Ganti akun</div>
+          </div>
         </div>
-        <div class="topbar-actions">
-          <button id="reload" type="button" title="Muat ulang halaman akun aktif">Muat ulang</button>
+        <div id="account-list" role="listbox" aria-label="Daftar akun"></div>
+        <button id="add-account" class="add-button" type="button" data-i18n="addAccount">+ Tambah akun</button>
+
+        <!-- Konsep pengaturan Muse Deck, disesuaikan Mac: VPN tetap
+             per akun, jadi Jalur internet di sini milik akun aktif. -->
+        <div class="sidebar-section">
+          <div class="sidebar-heading" data-i18n="internetRoute">Jalur internet</div>
+          <div id="route-status" class="route-status">Belum ada akun</div>
+          <div id="route-detail" class="sidebar-note"></div>
+          <button id="open-settings" class="menu-button" type="button" data-i18n="importManageVpn">Impor file .conf / Kelola VPN</button>
         </div>
-      </header>
+
+        <div class="sidebar-section">
+          <div class="sidebar-heading" data-i18n="settings">Pengaturan</div>
+          <button id="menu-privacy" class="menu-button" type="button" data-i18n="privacy">Privasi</button>
+          <button id="leak-test" class="menu-button" type="button" data-i18n="leakTest">Tes kebocoran</button>
+          <button id="menu-language" class="menu-button" type="button" data-i18n="language">Bahasa</button>
+          <button id="menu-updates" class="menu-button" type="button"><span data-i18n="updates">Pembaruan</span><span id="update-dot" class="update-dot" hidden></span></button>
+          <button id="menu-diagnostics" class="menu-button" type="button" data-i18n="diagnostics">Diagnostik</button>
+          <button id="menu-downloads" class="menu-button" type="button" data-i18n="downloads">Unduhan</button>
+          <button id="menu-notifications" class="menu-button" type="button" data-i18n="notifications">Notifikasi</button>
+          <button id="menu-tour" class="menu-button" type="button" data-i18n="tour">Ulangi tour</button>
+        </div>
+      </aside>
 
       <!-- Area konten: halaman muse.ai asli akun aktif (webview
            native) memenuhi rect ini. Placeholder hanya untuk akun
-           tidur / VPN menyambung / terblokir / belum ada akun.
-           Tidak ada navigasi bawah. -->
-      <section id="content">
+           tidur / VPN menyambung / terblokir / belum ada akun. -->
+      <main id="content">
         <div id="placeholder" hidden></div>
-      </section>
-    </main>
+      </main>
+    </div>
 
     <!-- SATU panel pengaturan terpusat: semua akun diatur di sini,
          bukan panel terpisah per akun. -->
@@ -67,16 +69,16 @@
       <div class="settings-card">
         <div class="settings-head">
           <div>
-            <h2>Pengaturan</h2>
+            <h2 data-i18n="settings">Pengaturan</h2>
             <p class="hint">Semua akun diatur di panel ini saja — nama,
               jalur internet/VPN per akun, status, tidur, hapus. Satu
               tempat, tidak pisah-pisah.</p>
           </div>
-          <button id="close-settings" type="button">Tutup</button>
+          <button id="close-settings" type="button" data-i18n="close">Tutup</button>
         </div>
         <div id="settings-info"></div>
         <div id="settings-accounts"></div>
-        <button id="settings-add-account" type="button" class="add-button">+ Tambah akun</button>
+        <button id="settings-add-account" type="button" class="add-button" data-i18n="addAccount">+ Tambah akun</button>
       </div>
     </section>
 
