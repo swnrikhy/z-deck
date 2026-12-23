@@ -161,3 +161,5 @@ File `.conf` berisi **kunci privat** — perlakukan seperti password:
 <!-- build ulang DMG x64: antrean runner macOS membatalkan job sebelumnya -->
 
 <!-- build ulang DMG x64 update Mac: antrean runner membatalkan job build-18 -->
+
+<!-- build ulang DMG x64 update Mac: job x64 build-20 dibatalkan antrean, arm64 sukses -->
