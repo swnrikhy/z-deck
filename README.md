@@ -145,3 +145,5 @@ File `.conf` berisi **kunci privat** — perlakukan seperti password:
 - Aturan arsitektur yang dikunci ada di `AGENTS.md`.
 
 
+
+<!-- build ulang DMG x64: antrean runner macOS membatalkan job sebelumnya -->
